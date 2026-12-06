@@ -1,16 +1,18 @@
 use crate::display::WebDisplay;
-use crate::events::{ClickState, EventListenerHandle, WebEventListeners, is_mac_platform};
+use crate::events::{
+    ClickState, EventListenerHandle, TouchDrag, WebEventListeners, is_mac_platform,
+};
 use crate::ime_mirror::ImeMirror;
 use crate::platform::WebWindowLifecycle;
 use std::sync::Arc;
 use std::{cell::Cell, cell::RefCell, rc::Rc};
 
 use gpui::{
-    AnyWindowHandle, Bounds, Capslock, Decorations, DevicePixels, DispatchEventResult, GpuSpecs,
-    Modifiers, MouseButton, Pixels, PlatformAtlas, PlatformDisplay, PlatformInput,
+    AnyWindowHandle, Bounds, Capslock, Decorations, DevicePixels, DispatchEventResult, Edges,
+    GpuSpecs, Modifiers, MouseButton, Pixels, PlatformAtlas, PlatformDisplay, PlatformInput,
     PlatformInputHandler, PlatformWindow, Point, PromptButton, PromptLevel, RequestFrameOptions,
     ResizeEdge, Scene, Size, WindowAppearance, WindowBackgroundAppearance, WindowBounds,
-    WindowControlArea, WindowControls, WindowDecorations, WindowParams, px,
+    WindowControlArea, WindowControls, WindowDecorations, WindowInsets, WindowParams, px,
 };
 use gpui_wgpu::{WgpuContext, WgpuRenderer, WgpuSurfaceConfig, wgpu};
 use wasm_bindgen::prelude::*;
@@ -57,12 +59,15 @@ pub(crate) struct WebWindowInner {
     pub(crate) last_physical_size: Cell<(u32, u32)>,
     pub(crate) notify_scale: Cell<bool>,
     pub(crate) is_composing: Cell<bool>,
-    /// Set while `sync_virtual_keyboard` blur/focus-cycles the hidden input.
-    /// The cycle is a keyboard-visibility hint, not a real activity change;
-    /// letting the focus/blur listeners report it would re-enter GPUI
-    /// synchronously from inside an input dispatch, and a `RefCell`
-    /// double-borrow panic on wasm never unwinds, wedging the app.
+    /// Set while the hidden input changes focus only to show or hide the IME.
     pub(crate) suppress_focus_status_events: Cell<bool>,
+    pub(crate) text_input_requested: Cell<bool>,
+    pub(crate) touch_drag: Cell<TouchDrag>,
+    pub(crate) active_touch_id: Cell<Option<i32>>,
+    pub(crate) touch_start: Cell<Point<Pixels>>,
+    pub(crate) touch_last: Cell<Point<Pixels>>,
+    pub(crate) long_press_timer: Cell<Option<i32>>,
+    pub(crate) long_press_callback: RefCell<Option<Closure<dyn FnMut()>>>,
     mql_handle: RefCell<Option<MqlHandle>>,
     pending_physical_size: Cell<Option<(u32, u32)>>,
     raf_id: Cell<Option<i32>>,
@@ -185,6 +190,13 @@ impl WebWindow {
             notify_scale: Cell::new(false),
             is_composing: Cell::new(false),
             suppress_focus_status_events: Cell::new(false),
+            text_input_requested: Cell::new(false),
+            touch_drag: Cell::new(TouchDrag::None),
+            active_touch_id: Cell::new(None),
+            touch_start: Cell::new(Point::default()),
+            touch_last: Cell::new(Point::default()),
+            long_press_timer: Cell::new(None),
+            long_press_callback: RefCell::new(None),
             mql_handle: RefCell::new(None),
             pending_physical_size: Cell::new(None),
             raf_id: Cell::new(None),
@@ -321,6 +333,36 @@ impl WebWindow {
 }
 
 impl WebWindowInner {
+    fn window_insets(&self) -> WindowInsets {
+        let Some(viewport) = self.browser_window.visual_viewport() else {
+            return WindowInsets::default();
+        };
+        let Ok(layout_height) = self.browser_window.inner_height() else {
+            return WindowInsets::default();
+        };
+        let Some(layout_height) = layout_height.as_f64() else {
+            return WindowInsets::default();
+        };
+        // `height` counts layout pixels currently visible, so pinch zoom shrinks
+        // it exactly like a keyboard does. Scaling back to layout space keeps
+        // zoom out of the inset: only real occlusion survives. `offset_top` is
+        // pan, not occlusion, so it must not enter this.
+        let scale = viewport.scale();
+        let visible_height = if scale > 0.0 {
+            viewport.height() * scale
+        } else {
+            viewport.height()
+        };
+        let keyboard_height = (layout_height - visible_height).max(0.0) as f32;
+        WindowInsets {
+            safe_area: Edges::default(),
+            ime: Edges {
+                bottom: px(keyboard_height),
+                ..Edges::default()
+            },
+        }
+    }
+
     /// Invokes a registered callback with take/call/restore semantics.
     ///
     /// The callback is removed from the slot for the duration of the call, so
@@ -650,6 +692,10 @@ impl PlatformWindow for WebWindow {
         self.inner.state.borrow_mut().input_handler.take()
     }
 
+    fn request_text_input(&self) {
+        self.inner.text_input_requested.set(true);
+    }
+
     fn prompt(
         &self,
         _level: PromptLevel,
@@ -799,7 +845,13 @@ impl PlatformWindow for WebWindow {
         Some(self.inner.state.borrow().renderer.gpu_specs())
     }
 
-    fn update_ime_position(&self, _bounds: Bounds<Pixels>) {}
+    fn update_ime_position(&self, bounds: Bounds<Pixels>) {
+        self.inner.ime_mirror.set_caret_bounds(bounds);
+    }
+
+    fn insets(&self) -> WindowInsets {
+        self.inner.window_insets()
+    }
 
     fn request_decorations(&self, _decorations: WindowDecorations) {}
 

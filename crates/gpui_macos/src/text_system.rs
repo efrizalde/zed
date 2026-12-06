@@ -71,6 +71,10 @@ struct MacTextSystemState {
     font_ids_by_postscript_name: HashMap<String, FontId>,
     font_ids_by_font_key: HashMap<FontKey, SmallVec<[FontId; 4]>>,
     postscript_names_by_font_id: HashMap<FontId, String>,
+    /// Koko: FontIds loaded with the `kszl` size feature, and their scale.
+    font_scales: HashMap<FontId, f32>,
+    /// Koko: every FontId per PostScript name, to map shaped runs back to a scaled id.
+    font_ids_by_postscript_name_all: HashMap<String, Vec<FontId>>,
 }
 
 impl MacTextSystem {
@@ -84,6 +88,8 @@ impl MacTextSystem {
             font_ids_by_postscript_name: HashMap::default(),
             font_ids_by_font_key: HashMap::default(),
             postscript_names_by_font_id: HashMap::default(),
+            font_scales: HashMap::default(),
+            font_ids_by_postscript_name_all: HashMap::default(),
         }))
     }
 }
@@ -168,6 +174,7 @@ impl PlatformTextSystem for MacTextSystem {
             )?;
 
             let font_id = candidates[ix];
+            let font_id = lock.weight_variation(font_id, font.weight.0);
             lock.font_selections.insert(font.clone(), font_id);
             Ok(font_id)
         }
@@ -205,6 +212,10 @@ impl PlatformTextSystem for MacTextSystem {
 
     fn layout_line(&self, text: &str, font_size: Pixels, font_runs: &[FontRun]) -> LineLayout {
         self.0.write().layout_line(text, font_size, font_runs)
+    }
+
+    fn font_scale(&self, font_id: FontId) -> f32 {
+        self.0.read().font_scales.get(&font_id).copied().unwrap_or(1.0)
     }
 
     fn recommended_rendering_mode(
@@ -283,6 +294,15 @@ impl MacTextSystemState {
 
         let mut font_ids = SmallVec::new();
         let mut postscript_names_seen = HashSet::default();
+        // Koko: the `kszl` pseudo feature is a size scale, not an OpenType feature.
+        let scale = features.0.iter().find(|(tag, _)| tag == "kszl").map(|(_, value)| (*value as f32 / 1000.0).clamp(0.25, 4.0));
+        let stripped;
+        let features = if scale.is_some() {
+            stripped = FontFeatures(std::sync::Arc::new(features.0.iter().filter(|(tag, _)| tag != "kszl").cloned().collect()));
+            &stripped
+        } else {
+            features
+        };
         let family = self
             .memory_source
             .select_family_by_name(name)
@@ -373,8 +393,14 @@ impl MacTextSystemState {
             }
             let font_id = FontId(self.fonts.len());
             font_ids.push(font_id);
-            self.font_ids_by_postscript_name
-                .insert(postscript_name.clone(), font_id);
+            if let Some(scale) = scale {
+                self.font_scales.insert(font_id, scale);
+            }
+            self.font_ids_by_postscript_name_all.entry(postscript_name.clone()).or_default().push(font_id);
+            if scale.is_none() || !self.font_ids_by_postscript_name.contains_key(&postscript_name) {
+                self.font_ids_by_postscript_name
+                    .insert(postscript_name.clone(), font_id);
+            }
             self.postscript_names_by_font_id
                 .insert(font_id, postscript_name);
             self.fonts.push(font);
@@ -392,8 +418,22 @@ impl MacTextSystemState {
         self.fonts[font_id.0].glyph_for_char(ch).map(GlyphId)
     }
 
+    /// Koko: the FontId of a shaped run, matching its point size to a scaled id.
+    fn id_for_scaled_native_font(&mut self, requested_font: CTFont, line_size: Pixels) -> FontId {
+        let ratio = requested_font.pt_size() as f32 / f32::from(line_size).max(0.01);
+        if (ratio - 1.0).abs() > 0.005 {
+            if let Some(ids) = self.font_ids_by_postscript_name_all.get(&requested_font.postscript_name()) {
+                if let Some(id) = ids.iter().find(|id| self.font_scales.get(id).is_some_and(|s| (s - ratio).abs() < 0.01)) {
+                    return *id;
+                }
+            }
+        }
+        self.id_for_native_font(requested_font)
+    }
+
     fn id_for_native_font(&mut self, requested_font: CTFont) -> FontId {
-        let postscript_name = requested_font.postscript_name();
+        if let Some(font_id) = self.same_face(&requested_font) { return font_id; }
+        let postscript_name = native_font_key(&requested_font);
         if let Some(font_id) = self.font_ids_by_postscript_name.get(&postscript_name) {
             *font_id
         } else {
@@ -550,6 +590,7 @@ impl MacTextSystemState {
                 let length = utf16_end - utf16_start;
                 let cf_range = CFRange::init(utf16_start, length);
                 let font = &self.fonts[run.font_id.0];
+                let font_size = font_size * self.font_scales.get(&run.font_id).copied().unwrap_or(1.0);
 
                 let font_metrics = font.metrics();
                 let font_scale = f32::from(font_size) / font_metrics.units_per_em as f32;
@@ -565,7 +606,7 @@ impl MacTextSystemState {
                     string.set_attribute(
                         cf_range,
                         kCTFontAttributeName,
-                        &font.native_font().clone_with_font_size(font_size.into()),
+                        &sized_native_font(run.font_id, font, font_size.into()),
                     );
                 }
                 break_ligature = !break_ligature;
@@ -584,7 +625,7 @@ impl MacTextSystemState {
                     .downcast::<CTFont>()
                     .unwrap()
             };
-            let font_id = self.id_for_native_font(font);
+            let font_id = self.id_for_scaled_native_font(font, font_size);
 
             let glyphs = match runs.last_mut() {
                 Some(run) if run.font_id == font_id => &mut run.glyphs,
@@ -902,3 +943,5 @@ mod tests {
         assert!(layout.runs.is_empty());
     }
 }
+
+include!("font_weight.rs");

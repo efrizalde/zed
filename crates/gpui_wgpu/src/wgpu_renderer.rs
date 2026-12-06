@@ -1,3 +1,4 @@
+use crate::wgpu_backdrop::{WgpuBackdrop, backdrop_filter_enabled};
 use crate::{CompositorGpuHint, WgpuAtlas, WgpuContext};
 use anyhow::{Context as _, Result};
 use bytemuck::{Pod, Zeroable};
@@ -79,9 +80,20 @@ impl From<Bounds<ScaledPixels>> for PodBounds {
 
 #[repr(C)]
 #[derive(Clone, Copy, Pod, Zeroable)]
-struct SurfaceParams {
+struct PodContentMask {
     bounds: PodBounds,
-    content_mask: PodBounds,
+    rounded_clip: u32,
+    clip_generation: u32,
+}
+
+/// `SurfaceInstance` in shaders.wgsl: a texture drawn like a polychrome sprite.
+#[repr(C)]
+#[derive(Clone, Copy, Pod, Zeroable)]
+struct SurfaceInstance {
+    bounds: PodBounds,
+    content_mask: PodContentMask,
+    opacity: f32,
+    pad: u32,
 }
 
 #[repr(C)]
@@ -107,6 +119,8 @@ struct PathRasterizationVertex {
     st_position: Point<f32>,
     color: Background,
     bounds: Bounds<ScaledPixels>,
+    rounded_clip: u32,
+    pad: u32,
 }
 
 pub struct WgpuSurfaceConfig {
@@ -152,13 +166,13 @@ struct InstanceBindings {
     monochrome_sprites: InstanceBinding,
     subpixel_sprites: InstanceBinding,
     polychrome_sprites: InstanceBinding,
+    surfaces: InstanceBinding,
 }
 
 struct WgpuBindGroupLayouts {
     globals: wgpu::BindGroupLayout,
     instances: wgpu::BindGroupLayout,
     texture: wgpu::BindGroupLayout,
-    surfaces: wgpu::BindGroupLayout,
 }
 
 /// Shared GPU context reference, used to coordinate device recovery across multiple windows.
@@ -180,7 +194,9 @@ enum InstanceData {
 struct WgpuResources {
     device: Arc<wgpu::Device>,
     queue: Arc<wgpu::Queue>,
-    surface: wgpu::Surface<'static>,
+    /// `None` for an offscreen renderer, which draws into `readback` instead.
+    surface: Option<wgpu::Surface<'static>>,
+    readback: Option<Readback>,
     pipelines: WgpuPipelines,
     bind_group_layouts: WgpuBindGroupLayouts,
     atlas_sampler: wgpu::Sampler,
@@ -192,6 +208,23 @@ struct WgpuResources {
     path_intermediate_view: Option<wgpu::TextureView>,
     path_msaa_texture: Option<wgpu::Texture>,
     path_msaa_view: Option<wgpu::TextureView>,
+    /// Koko: the current `Scene::rounded_clips` (storage transport only).
+    rounded_clips: Option<wgpu::Buffer>,
+    /// Bytes of it this frame uses (the binding size, so `arrayLength` is the chain count).
+    rounded_clips_size: u64,
+    /// Koko: the scene backdrop filter's pipelines, scratches and uniforms.
+    backdrop: WgpuBackdrop,
+}
+
+/// Offscreen render target plus the buffer its pixels are copied into.
+struct Readback {
+    texture: wgpu::Texture,
+    view: wgpu::TextureView,
+    buffer: wgpu::Buffer,
+    width: u32,
+    height: u32,
+    /// wgpu requires buffer rows aligned to `COPY_BYTES_PER_ROW_ALIGNMENT`.
+    padded_bytes_per_row: u32,
 }
 
 impl WgpuResources {
@@ -307,9 +340,28 @@ impl WgpuRenderer {
         Self::new_internal(
             Some(Rc::clone(&gpu_context)),
             context,
-            surface,
+            Some(surface),
             config,
             compositor_gpu,
+            atlas,
+        )
+    }
+
+    /// Creates a renderer without a window. Frames are drawn with
+    /// [`render_to_pixels`](Self::render_to_pixels) and read back as RGBA, for
+    /// hosts that present frames themselves, such as a terminal.
+    pub fn new_offscreen(context: &WgpuContext, size: Size<DevicePixels>) -> anyhow::Result<Self> {
+        let atlas = Arc::new(WgpuAtlas::from_context(context));
+        Self::new_internal(
+            None,
+            context,
+            None,
+            WgpuSurfaceConfig {
+                size,
+                transparent: false,
+                preferred_present_mode: None,
+            },
+            None,
             atlas,
         )
     }
@@ -335,18 +387,27 @@ impl WgpuRenderer {
         config: WgpuSurfaceConfig,
     ) -> anyhow::Result<Self> {
         let atlas = Arc::new(WgpuAtlas::from_context(context));
-        Self::new_internal(None, context, surface, config, None, atlas)
+        Self::new_internal(None, context, Some(surface), config, None, atlas)
     }
 
     fn new_internal(
         gpu_context: Option<GpuContext>,
         context: &WgpuContext,
-        surface: wgpu::Surface<'static>,
+        surface: Option<wgpu::Surface<'static>>,
         config: WgpuSurfaceConfig,
         compositor_gpu: Option<CompositorGpuHint>,
         atlas: Arc<WgpuAtlas>,
     ) -> anyhow::Result<Self> {
-        let surface_caps = surface.get_capabilities(&context.adapter);
+        let surface_caps = match &surface {
+            Some(surface) => surface.get_capabilities(&context.adapter),
+            // Offscreen frames are read back as RGBA, the layout image consumers expect.
+            None => wgpu::SurfaceCapabilities {
+                formats: vec![wgpu::TextureFormat::Rgba8Unorm],
+                present_modes: vec![wgpu::PresentMode::Fifo],
+                alpha_modes: vec![wgpu::CompositeAlphaMode::Opaque],
+                usages: wgpu::TextureUsages::RENDER_ATTACHMENT,
+            },
+        };
         let preferred_formats = [
             wgpu::TextureFormat::Bgra8Unorm,
             wgpu::TextureFormat::Rgba8Unorm,
@@ -411,8 +472,15 @@ impl WgpuRenderer {
             );
         }
 
+        // Koko: the backdrop filter copies the region behind it out of the frame; a surface without COPY_SRC keeps the
+        // filter's fallback (its translucent fill alone).
+        let backdrop_copy = surface_caps.usages.contains(wgpu::TextureUsages::COPY_SRC);
         let surface_config = wgpu::SurfaceConfiguration {
-            usage: wgpu::TextureUsages::RENDER_ATTACHMENT,
+            usage: if backdrop_copy {
+                wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::COPY_SRC
+            } else {
+                wgpu::TextureUsages::RENDER_ATTACHMENT
+            },
             format: surface_format,
             width: clamped_width.max(1),
             height: clamped_height.max(1),
@@ -426,7 +494,9 @@ impl WgpuRenderer {
         };
         // Configure the surface immediately. The adapter selection process already validated
         // that this adapter can successfully configure this surface.
-        surface.configure(&context.device, &surface_config);
+        if let Some(surface) = &surface {
+            surface.configure(&context.device, &surface_config);
+        }
 
         let queue = Arc::clone(&context.queue);
         let rendering_params = RenderingParameters::new(&context.adapter, surface_format);
@@ -565,6 +635,7 @@ impl WgpuRenderer {
             device,
             queue,
             surface,
+            readback: None,
             pipelines,
             bind_group_layouts,
             atlas_sampler,
@@ -578,6 +649,9 @@ impl WgpuRenderer {
             path_intermediate_view: None,
             path_msaa_texture: None,
             path_msaa_view: None,
+            rounded_clips: None,
+            rounded_clips_size: 0,
+            backdrop: WgpuBackdrop::default(),
         };
 
         Ok(Self {
@@ -661,9 +735,21 @@ impl WgpuRenderer {
             count: None,
         };
 
+        // Koko: the rounded clip chains sit next to every storage instance binding.
+        let rounded_clips_entry = wgpu::BindGroupLayoutEntry {
+            binding: 1,
+            visibility: wgpu::ShaderStages::FRAGMENT,
+            ty: wgpu::BindingType::Buffer {
+                ty: wgpu::BufferBindingType::Storage { read_only: true },
+                has_dynamic_offset: false,
+                min_binding_size: None,
+            },
+            count: None,
+        };
+        let instance_entries = [instance_data_entry, rounded_clips_entry];
         let instances = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
             label: Some("instances_layout"),
-            entries: &[instance_data_entry],
+            entries: if uses_webgl_instance_data { &instance_entries[..1] } else { &instance_entries[..] },
         });
 
         let texture = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
@@ -688,55 +774,10 @@ impl WgpuRenderer {
             ],
         });
 
-        let surfaces = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
-            label: Some("surfaces_layout"),
-            entries: &[
-                wgpu::BindGroupLayoutEntry {
-                    binding: 0,
-                    visibility: wgpu::ShaderStages::VERTEX_FRAGMENT,
-                    ty: wgpu::BindingType::Buffer {
-                        ty: wgpu::BufferBindingType::Uniform,
-                        has_dynamic_offset: false,
-                        min_binding_size: NonZeroU64::new(
-                            std::mem::size_of::<SurfaceParams>() as u64
-                        ),
-                    },
-                    count: None,
-                },
-                wgpu::BindGroupLayoutEntry {
-                    binding: 1,
-                    visibility: wgpu::ShaderStages::FRAGMENT,
-                    ty: wgpu::BindingType::Texture {
-                        sample_type: wgpu::TextureSampleType::Float { filterable: true },
-                        view_dimension: wgpu::TextureViewDimension::D2,
-                        multisampled: false,
-                    },
-                    count: None,
-                },
-                wgpu::BindGroupLayoutEntry {
-                    binding: 2,
-                    visibility: wgpu::ShaderStages::FRAGMENT,
-                    ty: wgpu::BindingType::Texture {
-                        sample_type: wgpu::TextureSampleType::Float { filterable: true },
-                        view_dimension: wgpu::TextureViewDimension::D2,
-                        multisampled: false,
-                    },
-                    count: None,
-                },
-                wgpu::BindGroupLayoutEntry {
-                    binding: 3,
-                    visibility: wgpu::ShaderStages::FRAGMENT,
-                    ty: wgpu::BindingType::Sampler(wgpu::SamplerBindingType::Filtering),
-                    count: None,
-                },
-            ],
-        });
-
         WgpuBindGroupLayouts {
             globals,
             instances,
             texture,
-            surfaces,
         }
     }
 
@@ -1046,8 +1087,8 @@ impl WgpuRenderer {
             "vs_surface",
             "fs_surface",
             &layouts.globals,
-            &layouts.surfaces,
-            None,
+            &layouts.instances,
+            Some(&layouts.texture),
             wgpu::PrimitiveTopology::TriangleStrip,
             &[Some(color_target)],
             1,
@@ -1159,9 +1200,9 @@ impl WgpuRenderer {
                 texture.destroy();
             }
 
-            resources
-                .surface
-                .configure(&resources.device, &surface_config);
+            if let Some(surface) = &resources.surface {
+                surface.configure(&resources.device, &surface_config);
+            }
 
             // Invalidate intermediate textures - they will be lazily recreated
             // in draw() after we confirm the surface is healthy. This avoids
@@ -1218,9 +1259,9 @@ impl WgpuRenderer {
             let Some(resources) = self.resources.as_mut() else {
                 return;
             };
-            resources
-                .surface
-                .configure(&resources.device, &surface_config);
+            if let Some(surface) = &resources.surface {
+                surface.configure(&resources.device, &surface_config);
+            }
             resources.pipelines = Self::create_pipelines(
                 &resources.device,
                 &resources.bind_group_layouts,
@@ -1249,6 +1290,13 @@ impl WgpuRenderer {
         self.dual_source_blending
     }
 
+    /// Koko: whether `draw` runs the scene backdrop filter; the conditions `record_frame` checks per frame.
+    pub fn backdrop_filter_supported(&self) -> bool {
+        backdrop_filter_enabled()
+            && !self.uses_webgl_instance_data
+            && self.surface_config.usage.contains(wgpu::TextureUsages::COPY_SRC)
+    }
+
     pub fn gpu_specs(&self) -> GpuSpecs {
         GpuSpecs {
             is_software_emulated: self.adapter_info.device_type == wgpu::DeviceType::Cpu,
@@ -1256,6 +1304,11 @@ impl WgpuRenderer {
             driver_name: self.adapter_info.driver.clone(),
             driver_info: self.adapter_info.driver_info.clone(),
         }
+    }
+
+    pub fn gpu_context(&self) -> (Arc<wgpu::Device>, Arc<wgpu::Queue>) {
+        let resources = self.resources();
+        (resources.device.clone(), resources.queue.clone())
     }
 
     pub fn max_texture_size(&self) -> u32 {
@@ -1308,24 +1361,20 @@ impl WgpuRenderer {
 
         self.atlas.before_frame();
 
-        let frame = match self.resources().surface.get_current_texture() {
+        let Some(surface) = self.resources().surface.as_ref() else {
+            log::error!("draw() called on an offscreen renderer; use render_to_pixels()");
+            return false;
+        };
+        let frame = match surface.get_current_texture() {
             wgpu::CurrentSurfaceTexture::Success(frame) => frame,
             wgpu::CurrentSurfaceTexture::Suboptimal(frame) => {
                 // Textures must be destroyed before the surface can be reconfigured.
                 drop(frame);
-                let surface_config = self.surface_config.clone();
-                let resources = self.resources_mut();
-                resources
-                    .surface
-                    .configure(&resources.device, &surface_config);
+                surface.configure(&self.resources().device, &self.surface_config);
                 return false;
             }
             wgpu::CurrentSurfaceTexture::Lost | wgpu::CurrentSurfaceTexture::Outdated => {
-                let surface_config = self.surface_config.clone();
-                let resources = self.resources_mut();
-                resources
-                    .surface
-                    .configure(&resources.device, &surface_config);
+                surface.configure(&self.resources().device, &self.surface_config);
                 return false;
             }
             wgpu::CurrentSurfaceTexture::Timeout | wgpu::CurrentSurfaceTexture::Occluded => {
@@ -1345,6 +1394,19 @@ impl WgpuRenderer {
             .texture
             .create_view(&wgpu::TextureViewDescriptor::default());
 
+        self.write_globals();
+
+        if let Err(error) = self.record_frame(scene, &frame.texture, &frame_view) {
+            log::error!("{error:#}");
+            self.resources().queue.submit(std::iter::empty());
+            return false;
+        }
+
+        frame.present();
+        true
+    }
+
+    fn write_globals(&self) {
         let gamma_params = GammaParams {
             gamma_ratios: self.rendering_params.gamma_ratios,
             grayscale_enhanced_contrast: self.rendering_params.grayscale_enhanced_contrast,
@@ -1391,18 +1453,206 @@ impl WgpuRenderer {
                 bytemuck::bytes_of(&gamma_params),
             );
         }
-
-        if let Err(error) = self.record_frame(scene, &frame_view) {
-            log::error!("{error:#}");
-            self.resources().queue.submit(std::iter::empty());
-            return false;
-        }
-
-        frame.present();
-        true
     }
 
-    fn record_frame(&mut self, scene: &Scene, frame_view: &wgpu::TextureView) -> Result<()> {
+    /// Renders `scene` offscreen and copies it into `pixels` as tightly packed
+    /// RGBA rows. `pixels` must hold `width * height * 4` bytes. Blocks until
+    /// the GPU finished, so the caller can hand the pixels on right away.
+    pub fn render_to_pixels(
+        &mut self,
+        scene: &Scene,
+        size: Size<DevicePixels>,
+        pixels: &mut [u8],
+    ) -> Result<()> {
+        anyhow::ensure!(
+            self.resources().surface.is_none(),
+            "render_to_pixels needs a renderer from new_offscreen"
+        );
+        anyhow::ensure!(!self.device_lost(), "the GPU device was lost");
+        let width = (size.width.0.max(1) as u32).min(self.max_texture_size);
+        let height = (size.height.0.max(1) as u32).min(self.max_texture_size);
+        let unpadded_bytes_per_row = width * 4;
+        anyhow::ensure!(
+            pixels.len() == unpadded_bytes_per_row as usize * height as usize,
+            "pixel buffer does not match {width}x{height}"
+        );
+
+        self.update_drawable_size(size);
+        self.atlas.before_frame();
+        self.ensure_intermediate_textures();
+        self.ensure_readback(width, height);
+        self.write_globals();
+        self.read_back(scene, width, height, pixels)
+    }
+
+    /// Koko: renders `scene` offscreen at the surface's current size and
+    /// returns it as tightly packed RGBA rows without presenting. This is the
+    /// automation screenshot on Linux: it reads the scene, not the window, so it
+    /// works under Xvfb and headless compositors alike.
+    pub fn render_to_rgba(&mut self, scene: &Scene) -> Result<(u32, u32, Vec<u8>)> {
+        anyhow::ensure!(!self.device_lost(), "the GPU device was lost");
+        let width = self.surface_config.width.max(1).min(self.max_texture_size);
+        let height = self.surface_config.height.max(1).min(self.max_texture_size);
+        let mut pixels = vec![0; width as usize * height as usize * 4];
+        self.atlas.before_frame();
+        self.ensure_intermediate_textures();
+        self.ensure_readback(width, height);
+        self.write_globals();
+        self.read_back(scene, width, height, &mut pixels)?;
+        if matches!(
+            self.surface_config.format,
+            wgpu::TextureFormat::Bgra8Unorm | wgpu::TextureFormat::Bgra8UnormSrgb
+        ) {
+            for pixel in pixels.chunks_exact_mut(4) {
+                pixel.swap(0, 2);
+            }
+        }
+        Ok((width, height, pixels))
+    }
+
+    /// Records `scene` into the readback target and copies it into `pixels`.
+    fn read_back(&mut self, scene: &Scene, width: u32, height: u32, pixels: &mut [u8]) -> Result<()> {
+        let unpadded_bytes_per_row = width * 4;
+        let (texture, view) = self
+            .resources()
+            .readback
+            .as_ref()
+            .map(|readback| (readback.texture.clone(), readback.view.clone()))
+            .context("readback target was just created")?;
+        self.record_frame(scene, &texture, &view)?;
+
+        let resources = self.resources();
+        let readback = resources
+            .readback
+            .as_ref()
+            .context("readback target was just created")?;
+        let mut encoder =
+            resources
+                .device
+                .create_command_encoder(&wgpu::CommandEncoderDescriptor {
+                    label: Some("readback_encoder"),
+                });
+        encoder.copy_texture_to_buffer(
+            readback.texture.as_image_copy(),
+            wgpu::TexelCopyBufferInfo {
+                buffer: &readback.buffer,
+                layout: wgpu::TexelCopyBufferLayout {
+                    offset: 0,
+                    bytes_per_row: Some(readback.padded_bytes_per_row),
+                    rows_per_image: Some(height),
+                },
+            },
+            wgpu::Extent3d {
+                width,
+                height,
+                depth_or_array_layers: 1,
+            },
+        );
+        let submission = resources.queue.submit(std::iter::once(encoder.finish()));
+
+        let slice = readback.buffer.slice(..);
+        let (sender, receiver) = std::sync::mpsc::channel();
+        slice.map_async(wgpu::MapMode::Read, move |result| {
+            sender.send(result).ok();
+        });
+        resources
+            .device
+            .poll(wgpu::PollType::Wait {
+                submission_index: Some(submission),
+                timeout: None,
+            })
+            .map_err(|error| anyhow::anyhow!("waiting for the GPU: {error:?}"))?;
+        receiver
+            .recv()
+            .context("the readback map callback never ran")?
+            .map_err(|error| anyhow::anyhow!("mapping the readback buffer: {error}"))?;
+
+        {
+            let mapped = slice.get_mapped_range();
+            let padded = readback.padded_bytes_per_row as usize;
+            let unpadded = unpadded_bytes_per_row as usize;
+            for (source, target) in mapped
+                .chunks_exact(padded)
+                .zip(pixels.chunks_exact_mut(unpadded))
+            {
+                target.copy_from_slice(&source[..unpadded]);
+            }
+        }
+        readback.buffer.unmap();
+
+        if let Some(error) = self.last_error.lock().unwrap().take() {
+            anyhow::bail!("GPU error during offscreen frame: {error}");
+        }
+        Ok(())
+    }
+
+    fn ensure_readback(&mut self, width: u32, height: u32) {
+        let format = self.surface_config.format;
+        let resources = self.resources_mut();
+        if resources
+            .readback
+            .as_ref()
+            .is_some_and(|readback| readback.width == width && readback.height == height)
+        {
+            return;
+        }
+        let texture = resources.device.create_texture(&wgpu::TextureDescriptor {
+            label: Some("readback_texture"),
+            size: wgpu::Extent3d {
+                width,
+                height,
+                depth_or_array_layers: 1,
+            },
+            mip_level_count: 1,
+            sample_count: 1,
+            dimension: wgpu::TextureDimension::D2,
+            format,
+            usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::COPY_SRC,
+            view_formats: &[],
+        });
+        let view = texture.create_view(&wgpu::TextureViewDescriptor::default());
+        let padded_bytes_per_row = (width * 4).next_multiple_of(wgpu::COPY_BYTES_PER_ROW_ALIGNMENT);
+        let buffer = resources.device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("readback_buffer"),
+            size: u64::from(padded_bytes_per_row) * u64::from(height),
+            usage: wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::MAP_READ,
+            mapped_at_creation: false,
+        });
+        resources.readback = Some(Readback {
+            texture,
+            view,
+            buffer,
+            width,
+            height,
+            padded_bytes_per_row,
+        });
+    }
+
+    fn record_frame(
+        &mut self,
+        scene: &Scene,
+        frame_texture: &wgpu::Texture,
+        frame_view: &wgpu::TextureView,
+    ) -> Result<()> {
+        if !self.uses_webgl_instance_data {
+            self.write_rounded_clips(&scene.rounded_clips);
+        }
+        // Koko: the backdrop filter needs the chain buffer (storage transport) and a frame it can copy from. Planned
+        // every frame, also without filters, so its scratch pool can release itself.
+        let backdrops = backdrop_filter_enabled()
+            && !self.uses_webgl_instance_data
+            && frame_texture.usage().contains(wgpu::TextureUsages::COPY_SRC);
+        {
+            let format = self.surface_config.format;
+            let (width, height) = (frame_texture.width(), frame_texture.height());
+            let resources = self.resources_mut();
+            if let Some(rounded_clips) = resources.rounded_clips.clone() {
+                let backdrop_list: &[gpui::Backdrop] = if backdrops { &scene.backdrops } else { &[] };
+                let rounded_clips_size = resources.rounded_clips_size;
+                let (device, queue) = (resources.device.clone(), resources.queue.clone());
+                resources.backdrop.prepare(&device, &queue, format, backdrop_list, width, height, &rounded_clips, rounded_clips_size);
+            }
+        }
         let mut instance_offset = 0;
         let instance_bindings = self
             .write_instances(scene, &mut instance_offset)
@@ -1444,6 +1694,29 @@ impl WgpuRenderer {
 
             for batch in scene.batches() {
                 match batch {
+                    // Koko: the backdrop filter ends the pass, filters the region behind it and resumes; without the
+                    // filter (WebGL, no COPY_SRC, KOKO_BACKDROP_FILTER=0) the translucent fill above it still paints.
+                    PrimitiveBatch::Backdrop(index) => {
+                        if !backdrops {
+                            continue;
+                        }
+                        drop(pass);
+                        self.resources().backdrop.encode(&mut encoder, index, frame_texture, frame_view);
+                        pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+                            label: Some("main_pass_after_backdrop"),
+                            color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                                view: frame_view,
+                                resolve_target: None,
+                                ops: wgpu::Operations {
+                                    load: wgpu::LoadOp::Load,
+                                    store: wgpu::StoreOp::Store,
+                                },
+                                depth_slice: None,
+                            })],
+                            depth_stencil_attachment: None,
+                            ..Default::default()
+                        });
+                    }
                     PrimitiveBatch::Quads(range) => self.draw_instances(
                         &instance_bindings.quads,
                         &self.resources().pipelines.quads,
@@ -1526,9 +1799,12 @@ impl WgpuRenderer {
                         instance_range(range),
                         &mut pass,
                     ),
-                    // Surfaces are macOS-only for video playback and are not
-                    // implemented by the WGPU renderer.
-                    PrimitiveBatch::Surfaces(_surfaces) => {}
+                    PrimitiveBatch::Surfaces(range) => self.draw_surfaces(
+                        &instance_bindings.surfaces,
+                        &scene.surfaces,
+                        instance_range(range),
+                        &mut pass,
+                    ),
                 }
             }
         }
@@ -1537,6 +1813,45 @@ impl WgpuRenderer {
             .queue
             .submit(std::iter::once(encoder.finish()));
         Ok(())
+    }
+
+    // Ported from gpui-ce #39 / #121: sample a wgpu texture in the scene, one draw per surface (each has its own
+    // texture), with the instance record carrying bounds, the rounded clip chain and opacity.
+    #[cfg(any(target_os = "linux", target_os = "freebsd"))]
+    fn draw_surfaces(
+        &self,
+        instances: &InstanceBinding,
+        surfaces: &[gpui::PaintSurface],
+        range: Range<u32>,
+        pass: &mut wgpu::RenderPass<'_>,
+    ) {
+        let resources = self.resources();
+        for index in range {
+            let Some(surface) = surfaces.get(index as usize) else {
+                continue;
+            };
+            let Some(texture) = surface.texture.downcast_ref::<wgpu::Texture>() else {
+                continue;
+            };
+            let view = texture.create_view(&wgpu::TextureViewDescriptor::default());
+            let bind_group = self.create_texture_bind_group("surface_texture_bind_group", &view);
+            pass.set_pipeline(&resources.pipelines.surfaces);
+            pass.set_bind_group(0, &resources.globals_bind_group, &[]);
+            pass.set_bind_group(1, &instances.bind_group, &[]);
+            pass.set_bind_group(2, &bind_group, &[]);
+            let instance = instances.first_instance + index;
+            pass.draw(0..4, instance..instance + 1);
+        }
+    }
+
+    #[cfg(not(any(target_os = "linux", target_os = "freebsd")))]
+    fn draw_surfaces(
+        &self,
+        _instances: &InstanceBinding,
+        _surfaces: &[gpui::PaintSurface],
+        _range: Range<u32>,
+        _pass: &mut wgpu::RenderPass<'_>,
+    ) {
     }
 
     fn write_instances(
@@ -1574,6 +1889,24 @@ impl WgpuRenderer {
                 "polychrome_sprites_bind_group",
                 instance_offset,
                 &scene.polychrome_sprites,
+            )?,
+            surfaces: self.write_instance_binding(
+                "surfaces_bind_group",
+                instance_offset,
+                &scene
+                    .surfaces
+                    .iter()
+                    .map(|surface| SurfaceInstance {
+                        bounds: surface.bounds.into(),
+                        content_mask: PodContentMask {
+                            bounds: surface.content_mask.bounds.into(),
+                            rounded_clip: surface.content_mask.rounded_clip,
+                            clip_generation: surface.content_mask.clip_generation,
+                        },
+                        opacity: surface.opacity,
+                        pad: 0,
+                    })
+                    .collect::<Vec<_>>(),
             )?,
         })
     }
@@ -1713,6 +2046,8 @@ impl WgpuRenderer {
                 st_position: v.st_position,
                 color: path.color,
                 bounds,
+                rounded_clip: path.content_mask.rounded_clip,
+                pad: 0,
             }));
         }
 
@@ -1820,26 +2155,73 @@ impl WgpuRenderer {
             .create_bind_group(&wgpu::BindGroupDescriptor {
                 label: Some(label),
                 layout: &resources.bind_group_layouts.instances,
-                entries: &[wgpu::BindGroupEntry {
-                    binding: 0,
-                    resource: match &resources.instance_data {
-                        InstanceData::Storage(buffer) => {
-                            wgpu::BindingResource::Buffer(wgpu::BufferBinding {
-                                buffer,
-                                offset,
-                                size: NonZeroU64::new(size),
-                            })
-                        }
-                        InstanceData::Texture { view, .. } => {
-                            wgpu::BindingResource::TextureView(view)
-                        }
+                entries: &[
+                    wgpu::BindGroupEntry {
+                        binding: 0,
+                        resource: match &resources.instance_data {
+                            InstanceData::Storage(buffer) => {
+                                wgpu::BindingResource::Buffer(wgpu::BufferBinding {
+                                    buffer,
+                                    offset,
+                                    size: NonZeroU64::new(size),
+                                })
+                            }
+                            InstanceData::Texture { view, .. } => {
+                                wgpu::BindingResource::TextureView(view)
+                            }
+                        },
                     },
-                }],
+                    wgpu::BindGroupEntry {
+                        binding: 1,
+                        resource: match &resources.rounded_clips {
+                            Some(buffer) => wgpu::BindingResource::Buffer(wgpu::BufferBinding {
+                                buffer,
+                                offset: 0,
+                                size: NonZeroU64::new(resources.rounded_clips_size),
+                            }),
+                            None => wgpu::BindingResource::TextureView(match &resources.instance_data {
+                                InstanceData::Texture { view, .. } => view,
+                                InstanceData::Storage(_) => unreachable!("rounded clips are written before any storage binding"),
+                            }),
+                        },
+                    },
+                ][..if resources.rounded_clips.is_some() { 2 } else { 1 }],
             });
         Ok(InstanceBinding {
             bind_group,
             first_instance,
         })
+    }
+
+    /// Koko: upload the scene's rounded clip chains (at least one zero node,
+    /// since wgpu rejects empty bindings), growing the buffer by powers of two.
+    fn write_rounded_clips(&mut self, clips: &[gpui::RoundedClip]) {
+        let zero = [gpui::RoundedClip::default()];
+        // `KOKO_ROUNDED_CLIP=0` keeps every chain but squares its corners: the
+        // rectangular clip the app had before this port (the before/after check).
+        let square: Vec<gpui::RoundedClip>;
+        let clips = if clips.is_empty() {
+            &zero[..]
+        } else if std::env::var("KOKO_ROUNDED_CLIP").is_ok_and(|value| value == "0") {
+            square = clips.iter().map(|clip| if clip.kind == 0 { gpui::RoundedClip { radii: [0.0; 4], ..*clip } } else { *clip }).collect();
+            &square[..]
+        } else {
+            clips
+        };
+        let data = unsafe { Self::instance_bytes(clips) };
+        let resources = self.resources_mut();
+        let fits = resources.rounded_clips.as_ref().is_some_and(|buffer| buffer.size() >= data.len() as u64);
+        if !fits {
+            resources.rounded_clips = Some(resources.device.create_buffer(&wgpu::BufferDescriptor {
+                label: Some("rounded_clips"),
+                size: (data.len() as u64).next_power_of_two().max(1024),
+                usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST,
+                mapped_at_creation: false,
+            }));
+        }
+        resources.rounded_clips_size = data.len() as u64;
+        let resources = self.resources();
+        resources.queue.write_buffer(resources.rounded_clips.as_ref().unwrap(), 0, data);
     }
 
     fn write_instance_texture(resources: &WgpuResources, offset: u64, data: &[u8]) {
@@ -2027,7 +2409,7 @@ impl WgpuRenderer {
                 .as_mut()
                 .expect("GPU resources not available");
             surface.configure(&res.device, &self.surface_config);
-            res.surface = surface;
+            res.surface = Some(surface);
 
             // Invalidate intermediate textures — they'll be recreated lazily.
             res.invalidate_intermediate_textures();
@@ -2122,7 +2504,7 @@ impl WgpuRenderer {
         *self = Self::new_internal(
             Some(gpu_context.clone()),
             context,
-            surface,
+            Some(surface),
             config,
             self.compositor_gpu,
             self.atlas.clone(),
@@ -2222,6 +2604,111 @@ mod tests {
         );
     }
 
+    #[test]
+    fn backdrop_shader_is_valid_wgsl() {
+        validate_wgsl(include_str!("backdrop.wgsl"), naga::valid::Capabilities::empty());
+    }
+
+    /// Koko: the backdrop filter on a real adapter (Metal, Vulkan or lavapipe; skipped without one). Stripes behind a
+    /// rounded filter blur to their mean inside it, stay exact outside it and in its rounded-off corner, and what is
+    /// painted after the filter stays sharp.
+    #[test]
+    fn backdrop_filter_blurs_behind_and_keeps_later_content_sharp() {
+        use gpui::{Backdrop, Bounds, ContentMask, Hsla, Quad, point, size};
+        let Ok(context) = WgpuContext::new_offscreen() else {
+            eprintln!("no adapter: skipped");
+            return;
+        };
+        let (width, height) = (200, 120);
+        let target = size(DevicePixels(width), DevicePixels(height));
+        let mut renderer = WgpuRenderer::new_offscreen(&context, target).expect("offscreen renderer");
+        let whole = Bounds { origin: point(ScaledPixels(0.), ScaledPixels(0.)), size: size(ScaledPixels(width as f32), ScaledPixels(height as f32)) };
+        let mask = ContentMask { bounds: whole, rounded_clip: 0, clip_generation: 0 };
+        let quad = |x: f32, y: f32, w: f32, h: f32, color: Hsla| Quad {
+            bounds: Bounds { origin: point(ScaledPixels(x), ScaledPixels(y)), size: size(ScaledPixels(w), ScaledPixels(h)) },
+            content_mask: mask.clone(),
+            background: color.into(),
+            ..Default::default()
+        };
+        let mut scene = Scene::default();
+        scene.insert_primitive(quad(0., 0., width as f32, height as f32, gpui::black()));
+        for stripe in (0..width).step_by(8) {
+            scene.insert_primitive(quad(stripe as f32, 0., 4., height as f32, gpui::white()));
+        }
+        let card = Bounds { origin: point(ScaledPixels(40.), ScaledPixels(20.)), size: size(ScaledPixels(120.), ScaledPixels(80.)) };
+        scene.insert_primitive(Backdrop { order: 0, bounds: card, content_mask: mask.clone(), blur: ScaledPixels(16.), radius: ScaledPixels(16.), saturation: 1., opacity: 1., fade_top: 0. });
+        scene.insert_primitive(quad(98., 40., 4., 40., gpui::red()));
+        scene.finish();
+        let mut pixels = vec![0u8; (width * height * 4) as usize];
+        renderer.render_to_pixels(&scene, target, &mut pixels).expect("render");
+        let at = |x: i32, y: i32| {
+            let i = ((y * width + x) * 4) as usize;
+            [pixels[i], pixels[i + 1], pixels[i + 2], pixels[i + 3]]
+        };
+        // Outside: exact stripes.
+        for x in 0..30 {
+            let expected = if x % 8 < 4 { 255 } else { 0 };
+            assert_eq!(at(x, 60)[0], expected, "outside x={x}");
+        }
+        // Inside, away from the halo: the stripes' mean, flat.
+        let row: Vec<f32> = (60..95).map(|x| at(x, 50)[1] as f32).collect();
+        let mean = row.iter().sum::<f32>() / row.len() as f32;
+        let spread = row.iter().map(|v| (v - mean).abs()).fold(0f32, f32::max);
+        assert!((mean - 127.5).abs() < 12., "blurred mean {mean}");
+        assert!(spread < 6., "blurred spread {spread}");
+        // The rounded-off corner keeps the destination.
+        assert!([0, 255].contains(&at(40, 20)[1]), "corner {:?}", at(40, 20));
+        // Painted after the filter: sharp.
+        assert_eq!(at(99, 60), [255, 0, 0, 255]);
+        assert!(at(96, 60)[0] < 200 && at(96, 60)[1] > 60, "neighbour of the sharp line {:?}", at(96, 60));
+    }
+
+    /// Koko: an odd-sized target under a half-resolution filter covering all of it, at half coverage. The crop is the
+    /// whole target, so its last column and row must be copied too: the vertical pass mixes the destination there.
+    #[test]
+    fn backdrop_filter_copies_the_last_column_and_row_of_an_odd_target() {
+        use gpui::{Backdrop, Bounds, ContentMask, Hsla, Quad, point, size};
+        let Ok(context) = WgpuContext::new_offscreen() else {
+            eprintln!("no adapter: skipped");
+            return;
+        };
+        let (width, height) = (201, 121);
+        let target = size(DevicePixels(width), DevicePixels(height));
+        let mut renderer = WgpuRenderer::new_offscreen(&context, target).expect("offscreen renderer");
+        let whole = Bounds { origin: point(ScaledPixels(0.), ScaledPixels(0.)), size: size(ScaledPixels(width as f32), ScaledPixels(height as f32)) };
+        let mask = ContentMask { bounds: whole, rounded_clip: 0, clip_generation: 0 };
+        let quad = |x: f32, y: f32, w: f32, h: f32, color: Hsla| Quad {
+            bounds: Bounds { origin: point(ScaledPixels(x), ScaledPixels(y)), size: size(ScaledPixels(w), ScaledPixels(h)) },
+            content_mask: mask.clone(),
+            background: color.into(),
+            ..Default::default()
+        };
+        let green: Hsla = gpui::rgb(0x00a000).into();
+        let mut scene = Scene::default();
+        scene.insert_primitive(quad(0., 0., width as f32, height as f32, green));
+        // Stripes far (> 3 sigma) from the last column and row, so the filter visibly ran.
+        for stripe in (0..96).step_by(8) {
+            scene.insert_primitive(quad(stripe as f32, 0., 4., 60., gpui::white()));
+        }
+        scene.insert_primitive(Backdrop { order: 0, bounds: whole, content_mask: mask.clone(), blur: ScaledPixels(16.), radius: ScaledPixels(0.), saturation: 1., opacity: 0.5, fade_top: 0. });
+        scene.finish();
+        let mut pixels = vec![0u8; (width * height * 4) as usize];
+        renderer.render_to_pixels(&scene, target, &mut pixels).expect("render");
+        let at = |x: i32, y: i32| {
+            let i = ((y * width + x) * 4) as usize;
+            [pixels[i], pixels[i + 1], pixels[i + 2], pixels[i + 3]]
+        };
+        let near = |pixel: [u8; 4]| pixel[0] < 4 && (pixel[1] as i32 - 0xa0).abs() < 4 && pixel[2] < 4;
+        for y in 0..height {
+            assert!(near(at(width - 1, y)), "last column y={y}: {:?}", at(width - 1, y));
+        }
+        for x in 110..width {
+            assert!(near(at(x, height - 1)), "last row x={x}: {:?}", at(x, height - 1));
+        }
+        let stripe = at(1, 30);
+        assert!(stripe[0] > 20 && stripe[0] < 235, "the stripes are not blurred: {stripe:?}");
+    }
+
     fn validate_wgsl(source: &str, capabilities: naga::valid::Capabilities) {
         let module = naga::front::wgsl::parse_str(source).expect("shader should parse");
         naga::valid::Validator::new(naga::valid::ValidationFlags::all(), capabilities)
@@ -2239,5 +2726,17 @@ mod tests {
         assert_eq!(std::mem::size_of::<MonochromeSprite>(), 28 * 4);
         assert_eq!(std::mem::size_of::<SubpixelSprite>(), 28 * 4);
         assert_eq!(std::mem::size_of::<PolychromeSprite>(), 24 * 4);
+    }
+
+    // gpui-ce samples an RGBA wgpu texture, not YCbCr video planes.
+    // https://github.com/gpui-ce/gpui-ce/commit/6d043b22e477
+    #[test]
+    fn surface_shader_samples_a_single_rgba_texture() {
+        assert!(
+            STORAGE_BUFFER_SHADERS.contains("@group(1) @binding(1) var t_surface: texture_2d<f32>")
+        );
+        assert!(!STORAGE_BUFFER_SHADERS.contains("var t_y: texture_2d<f32>"));
+        assert!(!STORAGE_BUFFER_SHADERS.contains("var t_cb_cr: texture_2d<f32>"));
+        assert!(WEBGL_SHADERS.contains("@group(1) @binding(1) var t_surface: texture_2d<f32>"));
     }
 }

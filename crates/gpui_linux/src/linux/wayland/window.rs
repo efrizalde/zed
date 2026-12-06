@@ -1,3 +1,4 @@
+use wayland_protocols::ext::background_effect::v1::client::ext_background_effect_surface_v1::ExtBackgroundEffectSurfaceV1;
 use std::{
     cell::{Cell, Ref, RefCell, RefMut},
     ffi::c_void,
@@ -103,6 +104,7 @@ pub struct WaylandWindowState {
     pub surface: wl_surface::WlSurface,
     app_id: Option<String>,
     appearance: WindowAppearance,
+    background_effect: Option<ExtBackgroundEffectSurfaceV1>,
     blur: Option<org_kde_kwin_blur::OrgKdeKwinBlur>,
     viewport: Option<wp_viewport::WpViewport>,
     outputs: HashMap<ObjectId, Output>,
@@ -600,6 +602,7 @@ impl WaylandWindowState {
             children: FxHashMap::default(),
             surface,
             app_id: options.app_id,
+            background_effect: None,
             blur: None,
             viewport,
             globals,
@@ -763,6 +766,8 @@ impl Drop for WaylandWindow {
         let client = state.client.clone();
 
         state.renderer.destroy();
+
+        if let Some(effect) = &state.background_effect { effect.destroy(); }
 
         // Destroy blur first, this has no dependencies.
         if let Some(blur) = &state.blur {
@@ -1023,6 +1028,11 @@ impl WaylandWindowStatePtr {
             // presented buffer guarantees a compositor frame callback.
             _ => {}
         }
+    }
+
+    pub(crate) fn refresh_material(&self) {
+        update_window(self.state.borrow_mut());
+        self.request_redraw();
     }
 
     fn request_redraw(&self) {
@@ -1769,7 +1779,9 @@ impl PlatformWindow for WaylandWindow {
             // The serial isn't exactly important here, since the activation is probably going to be rejected anyway.
             let serial = state.client.get_serial(SerialKind::MousePress);
             token.set_app_id(app_id);
-            token.set_serial(serial.as_raw(), &state.globals.seat);
+            if let Some(seat) = state.client.seat() {
+                token.set_serial(serial.as_raw(), &seat);
+            }
             token.set_surface(&state.surface);
             token.commit();
         }
@@ -1788,6 +1800,15 @@ impl PlatformWindow for WaylandWindow {
     fn set_title(&mut self, title: &str) {
         if let Some(toplevel) = self.borrow().surface_state.toplevel() {
             toplevel.set_title(title.to_string());
+        }
+    }
+
+    fn set_min_size(&self, size: Option<Size<Pixels>>) {
+        let state = self.borrow();
+        if let Some(toplevel) = state.surface_state.toplevel() {
+            let (width, height) = size.map_or((0, 0), |size| (f32::from(size.width) as i32, f32::from(size.height) as i32));
+            toplevel.set_min_size(width, height);
+            state.surface.commit();
         }
     }
 
@@ -1946,6 +1967,13 @@ impl PlatformWindow for WaylandWindow {
         self.0.schedule_frame();
     }
 
+    #[cfg(any(test, feature = "test-support"))]
+    fn render_to_image(&self, scene: &Scene) -> anyhow::Result<image::RgbaImage> {
+        let (width, height, pixels) = self.borrow_mut().renderer.render_to_rgba(scene)?;
+        image::RgbaImage::from_raw(width, height, pixels)
+            .ok_or_else(|| anyhow::anyhow!("the readback does not fill {width}x{height}"))
+    }
+
     fn sprite_atlas(&self) -> Arc<dyn PlatformAtlas> {
         let state = self.borrow();
         state.renderer.sprite_atlas().clone()
@@ -1954,9 +1982,10 @@ impl PlatformWindow for WaylandWindow {
     fn show_window_menu(&self, position: Point<Pixels>) {
         let state = self.borrow();
         let serial = state.client.get_serial(SerialKind::MousePress);
-        if let Some(toplevel) = state.surface_state.toplevel() {
+        if let (Some(toplevel), Some(seat)) = (state.surface_state.toplevel(), state.client.seat())
+        {
             toplevel.show_window_menu(
-                &state.globals.seat,
+                &seat,
                 serial.as_raw(),
                 f32::from(position.x) as i32,
                 f32::from(position.y) as i32,
@@ -1967,8 +1996,9 @@ impl PlatformWindow for WaylandWindow {
     fn start_window_move(&self) {
         let state = self.borrow();
         let serial = state.client.get_serial(SerialKind::MousePress);
-        if let Some(toplevel) = state.surface_state.toplevel() {
-            toplevel._move(&state.globals.seat, serial.as_raw());
+        if let (Some(toplevel), Some(seat)) = (state.surface_state.toplevel(), state.client.seat())
+        {
+            toplevel._move(&seat, serial.as_raw());
         }
     }
 
@@ -1983,9 +2013,10 @@ impl PlatformWindow for WaylandWindow {
 
     fn start_window_resize(&self, edge: gpui::ResizeEdge) {
         let state = self.borrow();
-        if let Some(toplevel) = state.surface_state.toplevel() {
+        if let (Some(toplevel), Some(seat)) = (state.surface_state.toplevel(), state.client.seat())
+        {
             toplevel.resize(
-                &state.globals.seat,
+                &seat,
                 state.client.get_serial(SerialKind::MousePress).as_raw(),
                 edge.to_xdg(),
             )
@@ -2101,6 +2132,19 @@ impl PlatformWindow for WaylandWindow {
         self.borrow().renderer.gpu_specs().into()
     }
 
+    fn backdrop_filter_supported(&self) -> bool {
+        self.borrow().renderer.backdrop_filter_supported()
+    }
+
+    fn gpu_context(&self) -> Option<Box<dyn std::any::Any>> {
+        let (device, queue) = self.borrow().renderer.gpu_context();
+        Some(Box::new((device, queue)))
+    }
+
+    fn gpu_device_lost(&self) -> Option<bool> {
+        Some(self.borrow().renderer.device_lost())
+    }
+
     fn play_system_bell(&self) {
         let state = self.borrow();
         let surface = if state.surface_state.toplevel().is_some() {
@@ -2199,13 +2243,31 @@ fn update_window(mut state: RefMut<WaylandWindowState>) {
         state.surface.set_opaque_region(None);
     }
 
+    let blur_region = state.globals.compositor.create_region(&state.globals.qh, ());
+    let radius = if state.decorations == WindowDecorations::Client && !state.fullscreen && !state.maximized
+        && !state.tiling.top && !state.tiling.bottom && !state.tiling.left && !state.tiling.right { 12 } else { 0 };
+    for [x, y, width, height] in crate::desktop_material::rounded_region(opaque_area.size.width, opaque_area.size.height, radius) {
+        blur_region.add(opaque_area.origin.x + x, opaque_area.origin.y + y, width, height);
+    }
+    let standard_blur = state.globals.background_effect_blur.load(std::sync::atomic::Ordering::Relaxed);
+    if let Some(manager) = &state.globals.background_effect_manager {
+        if state.background_effect.is_none() {
+            state.background_effect = Some(manager.get_background_effect(&state.surface, &state.globals.qh, ()));
+        }
+        if let Some(effect) = &state.background_effect {
+            effect.set_blur_region((standard_blur && state.background_appearance == WindowBackgroundAppearance::Blurred).then_some(&blur_region));
+        }
+    }
     if let Some(ref blur_manager) = state.globals.blur_manager {
-        if state.background_appearance == WindowBackgroundAppearance::Blurred {
+        if state.background_appearance == WindowBackgroundAppearance::Blurred && !standard_blur {
             if state.blur.is_none() {
                 let blur = blur_manager.create(&state.surface, &state.globals.qh, ());
                 state.blur = Some(blur);
             }
-            state.blur.as_ref().unwrap().commit();
+            if let Some(blur) = &state.blur {
+                blur.set_region(Some(&blur_region));
+                blur.commit();
+            }
         } else {
             // It probably doesn't hurt to clear the blur for opaque windows
             blur_manager.unset(&state.surface);
@@ -2215,6 +2277,7 @@ fn update_window(mut state: RefMut<WaylandWindowState>) {
         }
     }
 
+    blur_region.destroy();
     region.destroy();
 }
 

@@ -38,7 +38,10 @@ use smallvec::SmallVec;
 pub use test_app::*;
 #[cfg(any(test, feature = "test-support"))]
 pub use test_context::*;
-#[cfg(all(target_os = "macos", any(test, feature = "test-support")))]
+#[cfg(all(
+    any(target_os = "macos", target_os = "windows"),
+    any(test, feature = "test-support")
+))]
 pub use visual_test_context::*;
 
 #[cfg(any(feature = "inspector", debug_assertions))]
@@ -70,7 +73,10 @@ mod headless_app_context;
 mod test_app;
 #[cfg(any(test, feature = "test-support"))]
 mod test_context;
-#[cfg(all(target_os = "macos", any(test, feature = "test-support")))]
+#[cfg(all(
+    any(target_os = "macos", target_os = "windows"),
+    any(test, feature = "test-support")
+))]
 mod visual_test_context;
 
 /// The duration for which futures returned from [Context::on_app_quit] can run before the application fully quits.
@@ -775,6 +781,11 @@ pub struct App {
 }
 
 impl App {
+    /// The actual per-App arena, rather than the fallback thread-local arena.
+    pub fn element_arena_memory_bytes(&self) -> usize {
+        self.element_arena.borrow().capacity()
+    }
+
     #[allow(clippy::new_ret_no_self)]
     pub(crate) fn new_app(
         platform: Rc<dyn Platform>,
@@ -1392,7 +1403,8 @@ impl App {
     /// when the app uses a dark theme while the system is in light mode (or vice versa)
     /// so the window edges render to match the theme. While an appearance is forced,
     /// windows stop tracking system light/dark changes; pass `None` to resume following
-    /// the system. On other platforms this is a no-op.
+    /// the system. Koko: on Windows it sets DWM dark mode (the title bar and the Mica/Acrylic tint) and the windows
+    /// keep reporting the system's appearance. On other platforms this is a no-op.
     pub fn set_window_appearance(&self, appearance: Option<WindowAppearance>) {
         self.platform.set_window_appearance(appearance);
     }
@@ -1708,7 +1720,7 @@ impl App {
                     .values()
                     .filter_map(|window| {
                         let window = window.as_deref()?;
-                        window.invalidator.is_dirty().then_some(window.handle)
+                        ((!crate::window::scroll_input_frame_draw_enabled() || window.koko_test_clock_paused()) && window.invalidator.is_dirty()).then_some(window.handle)
                     })
                     .collect::<Vec<_>>()
                 {
@@ -2636,6 +2648,12 @@ impl App {
     /// Reset the prompt builder to the default implementation.
     pub fn reset_prompt_builder(&mut self) {
         self.prompt_builder = Some(PromptBuilder::Default);
+    }
+
+    /// Return an already completed asset without starting or retaining a load.
+    pub fn peek_asset<A: Asset>(&self, source: &A::Source) -> Option<A::Output> {
+        self.loading_assets.get(&(TypeId::of::<A>(), hash(source)))?
+            .downcast_ref::<Shared<Task<A::Output>>>()?.clone().now_or_never()
     }
 
     /// Remove an asset from GPUI's cache

@@ -58,6 +58,7 @@ x11rb::atom_manager! {
         WM_DELETE_WINDOW,
         WM_CHANGE_STATE,
         WM_TRANSIENT_FOR,
+        _KDE_NET_WM_BLUR_BEHIND_REGION,
         _NET_WM_PID,
         _NET_WM_NAME,
         _NET_WM_ICON,
@@ -290,7 +291,8 @@ pub struct X11WindowState {
 
 impl X11WindowState {
     fn is_transparent(&self) -> bool {
-        self.background_appearance != WindowBackgroundAppearance::Opaque
+        self.client_side_decorations_supported && (self.decorations == WindowDecorations::Client
+            || self.background_appearance != WindowBackgroundAppearance::Opaque)
     }
 }
 
@@ -1042,6 +1044,21 @@ impl X11Window {
 }
 
 impl X11WindowStatePtr {
+    fn update_blur(&self) {
+        let state = self.state.borrow();
+        let atom = state.atoms._KDE_NET_WM_BLUR_BEHIND_REGION;
+        if state.client_side_decorations_supported && state.background_appearance == WindowBackgroundAppearance::Blurred {
+            let radius = if state.decorations == WindowDecorations::Client && !state.fullscreen && !state.maximized_vertical && !state.maximized_horizontal && !state.edge_constraints.as_ref().is_some_and(|edges| { let tiling = edges.to_tiling(); tiling.top || tiling.bottom || tiling.left || tiling.right }) { (12.0 * state.scale_factor).round() as i32 } else { 0 };
+            let width = (f32::from(state.bounds.size.width) * state.scale_factor).round() as i32;
+            let height = (f32::from(state.bounds.size.height) * state.scale_factor).round() as i32;
+            let region: Vec<u32> = crate::desktop_material::rounded_region(width, height, radius).into_iter().flatten().map(|v| v as u32).collect();
+            check_reply(|| "X11 blur region failed.", self.xcb.change_property32(xproto::PropMode::REPLACE, self.x_window, atom, xproto::AtomEnum::CARDINAL, &region)).log_err();
+        } else {
+            check_reply(|| "X11 clear blur failed.", self.xcb.delete_property(self.x_window, atom)).log_err();
+        }
+        self.xcb.flush().log_err();
+    }
+
     pub fn should_close(&self) -> bool {
         let mut cb = self.callbacks.borrow_mut();
         if let Some(mut should_close) = cb.should_close.take() {
@@ -1307,6 +1324,7 @@ impl X11WindowStatePtr {
             result
         };
 
+        self.update_blur();
         let mut callbacks = self.callbacks.borrow_mut();
         if let Some(ref mut fun) = callbacks.resize {
             fun(content_size, scale_factor)
@@ -1540,6 +1558,23 @@ impl PlatformWindow for X11Window {
         self.0.state.borrow().hovered
     }
 
+    fn set_min_size(&self, size: Option<Size<Pixels>>) {
+        let state = self.0.state.borrow();
+        let max_texture_size = state.renderer.max_texture_size();
+        let mut size_hints = WmSizeHints::new();
+        size_hints.min_size = size.map(|size| {
+            let size = size.to_device_pixels(state.scale_factor);
+            (size.width.0, size.height.0)
+        });
+        size_hints.max_size = Some((max_texture_size as i32, max_texture_size as i32));
+        check_reply(
+            || "X11 change of WM_SIZE_HINTS failed.",
+            size_hints.set_normal_hints(&self.0.xcb, self.0.x_window),
+        )
+        .log_err();
+        xcb_flush(&self.0.xcb);
+    }
+
     fn set_title(&mut self, title: &str) {
         check_reply(
             || "X11 ChangeProperty8 on WM_NAME failed.",
@@ -1597,9 +1632,11 @@ impl PlatformWindow for X11Window {
 
     fn set_background_appearance(&self, background_appearance: WindowBackgroundAppearance) {
         let mut state = self.0.state.borrow_mut();
-        state.background_appearance = background_appearance;
+        state.background_appearance = if state.client_side_decorations_supported { background_appearance } else { WindowBackgroundAppearance::Opaque };
         let transparent = state.is_transparent();
         state.renderer.update_transparency(transparent);
+        drop(state);
+        self.0.update_blur();
     }
 
     fn background_appearance(&self) -> WindowBackgroundAppearance {
@@ -1742,6 +1779,13 @@ impl PlatformWindow for X11Window {
         if inner.renderer.needs_redraw() {
             inner.force_render_after_recovery = true;
         }
+    }
+
+    #[cfg(any(test, feature = "test-support"))]
+    fn render_to_image(&self, scene: &Scene) -> anyhow::Result<image::RgbaImage> {
+        let (width, height, pixels) = self.0.state.borrow_mut().renderer.render_to_rgba(scene)?;
+        image::RgbaImage::from_raw(width, height, pixels)
+            .ok_or_else(|| anyhow::anyhow!("the readback does not fill {width}x{height}"))
     }
 
     fn sprite_atlas(&self) -> Arc<dyn PlatformAtlas> {
@@ -1921,6 +1965,7 @@ impl PlatformWindow for X11Window {
         }
 
         drop(state);
+        self.0.update_blur();
         let mut callbacks = self.0.callbacks.borrow_mut();
         if let Some(appearance_changed) = callbacks.appearance_changed.as_mut() {
             appearance_changed();
@@ -1936,6 +1981,19 @@ impl PlatformWindow for X11Window {
 
     fn gpu_specs(&self) -> Option<GpuSpecs> {
         self.0.state.borrow().renderer.gpu_specs().into()
+    }
+
+    fn backdrop_filter_supported(&self) -> bool {
+        self.0.state.borrow().renderer.backdrop_filter_supported()
+    }
+
+    fn gpu_context(&self) -> Option<Box<dyn std::any::Any>> {
+        let (device, queue) = self.0.state.borrow().renderer.gpu_context();
+        Some(Box::new((device, queue)))
+    }
+
+    fn gpu_device_lost(&self) -> Option<bool> {
+        Some(self.0.state.borrow().renderer.device_lost())
     }
 
     fn play_system_bell(&self) {

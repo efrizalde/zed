@@ -78,6 +78,12 @@ impl TabStopMap {
     pub fn insert(&mut self, focus_handle: &FocusHandle) {
         self.insertion_history
             .push(TabStopOperation::Insert(focus_handle.clone()));
+        // A handle tracked by two elements (a wrapper and the element inside
+        // it) is one tab stop. A second node would make `prev` from the later
+        // node land on the earlier one, so Shift+Tab would not move.
+        if self.by_id.contains_key(&focus_handle.id) {
+            return;
+        }
         let mut path = self.current_path.clone();
         path.0.push(focus_handle.tab_index);
         let order = TabStopNode {
@@ -180,6 +186,57 @@ impl TabStopMap {
         }
 
         cursor.item()
+    }
+
+    pub fn next_among(
+        &self,
+        focused_id: Option<&FocusId>,
+        allowed: impl FnMut(&FocusId) -> bool,
+    ) -> Option<FocusHandle> {
+        self.among(focused_id, allowed, true)
+    }
+
+    pub fn prev_among(
+        &self,
+        focused_id: Option<&FocusId>,
+        allowed: impl FnMut(&FocusId) -> bool,
+    ) -> Option<FocusHandle> {
+        self.among(focused_id, allowed, false)
+    }
+
+    fn among(
+        &self,
+        focused_id: Option<&FocusId>,
+        mut allowed: impl FnMut(&FocusId) -> bool,
+        forward: bool,
+    ) -> Option<FocusHandle> {
+        let start_allowed = focused_id.is_some_and(|id| allowed(id));
+        let mut current = if start_allowed {
+            if forward {
+                self.next(focused_id)
+            } else {
+                self.prev(focused_id)
+            }
+        } else if forward {
+            self.next(None)
+        } else {
+            self.prev(None)
+        };
+        let first = current.as_ref().map(|handle| handle.id);
+        while let Some(handle) = current {
+            if allowed(&handle.id) {
+                return Some(handle);
+            }
+            current = if forward {
+                self.next(Some(&handle.id))
+            } else {
+                self.prev(Some(&handle.id))
+            };
+            if current.as_ref().map(|next| next.id) == first {
+                break;
+            }
+        }
+        None
     }
 
     pub fn replay(&mut self, nodes: &[TabStopOperation]) {
@@ -320,6 +377,24 @@ mod tests {
     use std::sync::Arc;
 
     #[test]
+    fn test_handle_tracked_twice_is_one_stop() {
+        let focus_map = Arc::new(FocusMap::default());
+        let mut map = TabStopMap::default();
+        let before = FocusHandle::new(&focus_map).tab_stop(true);
+        let twice = FocusHandle::new(&focus_map).tab_stop(true);
+        let after = FocusHandle::new(&focus_map).tab_stop(true);
+        map.insert(&before);
+        map.insert(&twice);
+        map.insert(&twice);
+        map.insert(&after);
+
+        assert_eq!(map.prev(Some(&twice.id)), Some(before.clone()));
+        assert_eq!(map.next(Some(&twice.id)), Some(after.clone()));
+        assert_eq!(map.prev(Some(&after.id)), Some(twice.clone()));
+        assert_eq!(map.tab_stop_count(), 3);
+    }
+
+    #[test]
     fn test_tab_handles() {
         let focus_map = Arc::new(FocusMap::default());
         let mut tab_index_map = TabStopMap::default();
@@ -405,6 +480,32 @@ mod tests {
         assert_eq!(
             tab_index_map.prev(Some(&expected[4].id)),
             Some(expected[3].clone())
+        );
+
+        let allowed = |id: &FocusId| id == &expected[1].id || id == &expected[3].id;
+        assert_eq!(
+            tab_index_map
+                .next_among(Some(&expected[1].id), allowed)
+                .map(|handle| handle.id),
+            Some(expected[3].id)
+        );
+        assert_eq!(
+            tab_index_map
+                .next_among(Some(&expected[3].id), allowed)
+                .map(|handle| handle.id),
+            Some(expected[1].id)
+        );
+        assert_eq!(
+            tab_index_map
+                .prev_among(Some(&expected[1].id), allowed)
+                .map(|handle| handle.id),
+            Some(expected[3].id)
+        );
+        assert_eq!(
+            tab_index_map
+                .next_among(None, allowed)
+                .map(|handle| handle.id),
+            Some(expected[1].id)
         );
     }
 

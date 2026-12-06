@@ -78,6 +78,37 @@ impl Drop for DrawWindowGuard<'_> {
     }
 }
 
+/// Koko: the window menu (Restore, Move, Size, Minimize, Maximize, Close) at a screen point, with
+/// its items enabled for the window's state as `DefWindowProc` would; the chosen command runs as
+/// WM_SYSCOMMAND. Also `PlatformWindow::show_window_menu`.
+pub(crate) fn show_system_menu(handle: HWND, screen: POINT) {
+    unsafe {
+        let menu = GetSystemMenu(handle, false);
+        if menu.is_invalid() {
+            return;
+        }
+        let maximized = IsZoomed(handle).as_bool();
+        let minimized = IsIconic(handle).as_bool();
+        let style = get_window_long(handle, GWL_STYLE) as u32;
+        let resizable = style & WS_THICKFRAME.0 != 0;
+        let set = |item: u32, enabled: bool| {
+            let _ = EnableMenuItem(menu, item, MF_BYCOMMAND | if enabled { MF_ENABLED } else { MF_GRAYED });
+        };
+        set(SC_RESTORE, maximized || minimized);
+        set(SC_MOVE, !maximized && !minimized);
+        set(SC_SIZE, resizable && !maximized && !minimized);
+        set(SC_MINIMIZE, style & WS_MINIMIZEBOX.0 != 0 && !minimized);
+        set(SC_MAXIMIZE, resizable && style & WS_MAXIMIZEBOX.0 != 0 && !maximized);
+        set(SC_CLOSE, true);
+        let _ = SetMenuDefaultItem(menu, SC_CLOSE, 0);
+        let flags = TPM_RETURNCMD | TPM_RIGHTBUTTON | TPM_TOPALIGN | TPM_LEFTALIGN;
+        let command = TrackPopupMenu(menu, flags, screen.x, screen.y, None, handle, None);
+        if command.0 != 0 {
+            PostMessageW(Some(handle), WM_SYSCOMMAND, WPARAM(command.0 as usize), LPARAM(0)).log_err();
+        }
+    }
+}
+
 impl WindowsWindowInner {
     pub(crate) fn handle_msg(
         self: &Rc<Self>,
@@ -119,9 +150,11 @@ impl WindowsWindowInner {
             // behavior of toggling whether the window is maximized.
             WM_NCLBUTTONDBLCLK | WM_NCLBUTTONDOWN => {
                 self.handle_nc_mouse_down_msg(handle, MouseButton::Left, wparam, lparam)
+                    .or_else(|| self.run_caption_press(handle, MouseButton::Left, msg, wparam, lparam))
             }
             WM_NCRBUTTONDOWN => {
                 self.handle_nc_mouse_down_msg(handle, MouseButton::Right, wparam, lparam)
+                    .or_else(|| self.run_caption_press(handle, MouseButton::Right, msg, wparam, lparam))
             }
             WM_NCMBUTTONDOWN => {
                 self.handle_nc_mouse_down_msg(handle, MouseButton::Middle, wparam, lparam)
@@ -222,7 +255,7 @@ impl WindowsWindowInner {
     }
 
     fn handle_get_min_max_info_msg(&self, lparam: LPARAM) -> Option<isize> {
-        let min_size = self.state.min_size?;
+        let min_size = self.state.min_size.get()?;
         let scale_factor = self.state.scale_factor.get();
         let boarder_offset = &self.state.border_offset;
 
@@ -961,9 +994,24 @@ impl WindowsWindowInner {
             return None;
         }
 
+        // The point Windows asks about, which for a touch or pen tap (or any sender) need not be
+        // where the cursor is: GPUI hit-tests it through `hit_test_position`.
+        let mut cursor_point = POINT {
+            x: lparam.signed_loword().into(),
+            y: lparam.signed_hiword().into(),
+        };
+        unsafe { ScreenToClient(handle, &mut cursor_point).ok().log_err() };
+        let scale_factor = self.state.scale_factor.get();
+
         let callback = self.state.callbacks.hit_test_window_control.take();
         let drag_area = if let Some(mut callback) = callback {
+            self.state.hit_test_point.set(Some(logical_point(
+                cursor_point.x as f32,
+                cursor_point.y as f32,
+                scale_factor,
+            )));
             let area = callback();
+            self.state.hit_test_point.set(None);
             self.state
                 .callbacks
                 .hit_test_window_control
@@ -978,6 +1026,7 @@ impl WindowsWindowInner {
                 WindowControlArea::Min if self.is_minimizable => Some(HTMINBUTTON as _),
                 WindowControlArea::Min if self.is_movable => Some(HTCAPTION as _),
                 WindowControlArea::Min => Some(HTNOWHERE as _),
+                WindowControlArea::Client => None,
             })
         } else {
             None
@@ -993,12 +1042,6 @@ impl WindowsWindowInner {
         // We need to calculate the frame thickness ourselves and do the hit test manually.
         let frame_y = get_frame_thicknessx(dpi);
         let frame_x = get_frame_thicknessy(dpi);
-        let mut cursor_point = POINT {
-            x: lparam.signed_loword().into(),
-            y: lparam.signed_hiword().into(),
-        };
-
-        unsafe { ScreenToClient(handle, &mut cursor_point).ok().log_err() };
         if self.is_resizable
             && !self.state.is_maximized()
             && 0 <= cursor_point.y
@@ -1094,6 +1137,41 @@ impl WindowsWindowInner {
         }
     }
 
+    /// A left or right press GPUI did not take on the caption or a border: `DefWindowProc` runs
+    /// Windows' own handling (the move or size loop, the double-click maximize, the system menu
+    /// on a right click) here, and then GPUI gets the release that handling consumed. Without it
+    /// the `MouseDown` dispatched for the press stays open in GPUI (an element that captured it
+    /// keeps the pointer), and clicks after a window drag are lost. When it returns with the
+    /// button still down (a double click's maximize), the release arrives itself.
+    fn run_caption_press(&self, handle: HWND, button: MouseButton, msg: u32, wparam: WPARAM, lparam: LPARAM) -> Option<isize> {
+        let result = unsafe { DefWindowProcW(handle, msg, wparam, lparam) };
+        let key = if button == MouseButton::Right { VK_RBUTTON } else { VK_LBUTTON };
+        if unsafe { GetKeyState(key.0 as i32) } >= 0
+            && let Some(mut func) = self.state.callbacks.input.take()
+        {
+            let mut cursor = POINT::default();
+            unsafe {
+                GetCursorPos(&mut cursor).log_err();
+                ScreenToClient(handle, &mut cursor).ok().log_err();
+            }
+            let scale_factor = self.state.scale_factor.get();
+            func(PlatformInput::MouseUp(MouseUpEvent {
+                button,
+                position: logical_point(cursor.x as f32, cursor.y as f32, scale_factor),
+                modifiers: current_modifiers(),
+                click_count: self.state.click_state.current_count.get(),
+            }));
+            self.state.callbacks.input.set(Some(func));
+            // Koko: the release was consumed, so no WM_NCRBUTTONUP follows to open the menu.
+            if button == MouseButton::Right && wparam.0 as u32 == HTCAPTION {
+                let mut cursor = POINT::default();
+                unsafe { GetCursorPos(&mut cursor).log_err() };
+                show_system_menu(handle, cursor);
+            }
+        }
+        Some(result.0)
+    }
+
     fn handle_nc_mouse_up_msg(
         &self,
         handle: HWND,
@@ -1118,10 +1196,19 @@ impl WindowsWindowInner {
             let handled = !func(input).propagate;
             self.state.callbacks.input.set(Some(func));
 
-            if handled {
+            if handled && !(button == MouseButton::Right && wparam.0 as u32 == HTCAPTION) {
                 return Some(0);
             }
         } else {
+        }
+
+        // Koko: a right click on the caption opens the window (system) menu. The window draws its
+        // own title bar, and `DefWindowProc` opens no menu for it here (seen on Windows 11: neither
+        // the release nor a WM_CONTEXTMENU did), so open it as Windows would and run the command.
+        // A control in the title bar answers HTCLIENT, so its own right click never comes here.
+        if button == MouseButton::Right && wparam.0 as u32 == HTCAPTION {
+            show_system_menu(handle, POINT { x: lparam.signed_loword().into(), y: lparam.signed_hiword().into() });
+            return Some(0);
         }
 
         let last_pressed = self.state.nc_button_pressed.take();
@@ -1215,6 +1302,15 @@ impl WindowsWindowInner {
             // system settings may emit a window message which wants to take the refcell self.state, so drop it
 
             self.system_settings().update(wparam.0);
+            // Koko: "Animation effects" (Settings › Accessibility › Visual effects) has no
+            // observer of its own; appearance observers re-read it with the rest of the
+            // window's look, so a change arrives while the app runs.
+            if wparam.0 == SPI_SETCLIENTAREAANIMATION.0 as usize
+                && let Some(mut callback) = self.state.callbacks.appearance_changed.take()
+            {
+                callback();
+                self.state.callbacks.appearance_changed.set(Some(callback));
+            }
         } else {
             self.handle_system_theme_changed(handle, lparam)?;
         };
@@ -1241,7 +1337,8 @@ impl WindowsWindowInner {
 
                     callback();
                     self.state.callbacks.appearance_changed.set(Some(callback));
-                    configure_dwm_dark_mode(handle, new_appearance);
+                    // Koko: the window still reports the system's appearance, but DWM keeps the app's override.
+                    configure_dwm_dark_mode(handle, dwm_appearance(new_appearance));
                 }
             }
         }

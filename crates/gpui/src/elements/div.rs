@@ -734,6 +734,12 @@ impl Interactivity {
 /// A trait for elements that want to use the standard GPUI event handlers that don't
 /// require any state.
 pub trait InteractiveElement: Sized {
+    /// Keep hover ownership stable when a retained host changes cached-view paths.
+    fn hover_owner(mut self, renderer: crate::EntityId, host: u64) -> Self {
+        self.interactivity().hover_owner = Some((renderer, host));
+        self
+    }
+
     /// Retrieve the interactivity state associated with this element
     fn interactivity(&mut self) -> &mut Interactivity;
 
@@ -748,6 +754,26 @@ pub trait InteractiveElement: Sized {
         self.interactivity().element_id = Some(id.into());
 
         Stateful { element: self }
+    }
+
+    /// Observe this element's own bounds every time it is painted.
+    ///
+    /// Unlike `Div::on_children_prepainted`, this needs no extra wrapper element,
+    /// so it can record the bounds of a leaf such as an image or an SVG without
+    /// changing how that leaf participates in layout.
+    ///
+    /// It reports from paint rather than prepaint because prepaint is
+    /// speculative: `List::prepaint` prepaints a range of rows, and can then roll
+    /// the window back through `Window::transact` and prepaint a different range.
+    /// A listener that ran in prepaint would keep the bounds of a row that is not
+    /// on screen. It does not fire for an element whose style is
+    /// `Visibility::Hidden`, which paints nothing.
+    fn on_painted(
+        mut self,
+        listener: impl Fn(Bounds<Pixels>, &mut Window, &mut App) + 'static,
+    ) -> Self {
+        self.interactivity().paint_bounds_listener = Some(Box::new(listener));
+        self
     }
 
     /// Track the focus state of the given focus handle on this element.
@@ -806,6 +832,12 @@ pub trait InteractiveElement: Sized {
         self
     }
 
+    /// Ease background and border colour changes caused by hover and press release (Koko).
+    fn color_transition(mut self, transition: crate::ColorTransition) -> Self {
+        self.interactivity().color_transition = Some(transition);
+        self
+    }
+
     /// Apply the given style to this element when the mouse hovers over it
     fn hover(mut self, f: impl FnOnce(StyleRefinement) -> StyleRefinement) -> Self {
         debug_assert!(
@@ -839,6 +871,17 @@ pub trait InteractiveElement: Sized {
         listener: impl Fn(&MouseDownEvent, &mut Window, &mut App) + 'static,
     ) -> Self {
         self.interactivity().on_mouse_down(button, listener);
+        self
+    }
+
+    /// Capture the pointer on left mouse down so move and up keep targeting this
+    /// element after the pointer leaves its bounds. Released on mouse up, or when
+    /// this element is not painted.
+    fn capture_pointer(mut self) -> Self
+    where
+        Self: Sized,
+    {
+        self.interactivity().capture_pointer = true;
         self
     }
 
@@ -1207,6 +1250,13 @@ pub trait InteractiveElement: Sized {
     /// The fluent API equivalent to [`Interactivity::block_mouse_except_scroll`].
     ///
     /// See [`Hitbox::is_hovered`] for details.
+    /// Occlude overlapping siblings, retaining mouse routing to ancestors.
+    fn block_non_ancestor_mouse(mut self) -> Self {
+        self.interactivity().hitbox_behavior = HitboxBehavior::BlockNonAncestorMouse;
+        self
+    }
+
+    /// Block non-scroll mouse interactions behind this element.
     fn block_mouse_except_scroll(mut self) -> Self {
         self.interactivity().block_mouse_except_scroll();
         self
@@ -2030,6 +2080,7 @@ pub(crate) struct AriaProperties {
 /// interactivity in the `Div` element.
 #[derive(Default)]
 pub struct Interactivity {
+    pub(crate) hover_owner: Option<(crate::EntityId, u64)>,
     /// The element ID of the element. In id is required to support a stateful subset of the interactivity such as on_click.
     pub element_id: Option<ElementId>,
     /// Whether the element was clicked. This will only be present after layout.
@@ -2057,6 +2108,7 @@ pub struct Interactivity {
     pub(crate) group_hover_style: Option<GroupStyle>,
     pub(crate) active_style: Option<Box<StyleRefinement>>,
     pub(crate) group_active_style: Option<GroupStyle>,
+    pub(crate) color_transition: Option<crate::ColorTransition>,
     pub(crate) drag_over_styles: Vec<(
         TypeId,
         Box<dyn Fn(&dyn Any, &mut Window, &mut App) -> StyleRefinement>,
@@ -2082,7 +2134,9 @@ pub struct Interactivity {
     pub(crate) tooltip_builder: Option<TooltipBuilder>,
     pub(crate) tooltip_show_delay: Option<Duration>,
     pub(crate) window_control: Option<WindowControlArea>,
+    pub(crate) paint_bounds_listener: Option<Box<dyn Fn(Bounds<Pixels>, &mut Window, &mut App)>>,
     pub(crate) hitbox_behavior: HitboxBehavior,
+    pub(crate) capture_pointer: bool,
     pub(crate) tab_index: Option<isize>,
     pub(crate) tab_group: bool,
     pub(crate) tab_stop: bool,
@@ -2276,11 +2330,12 @@ impl Interactivity {
                 }
 
                 window.with_text_style(style.text_style().cloned(), |window| {
+                    let overflow_mask = window.rounded_overflow_mask(&style, bounds);
                     window.with_content_mask(
-                        style.overflow_mask(bounds, window.rem_size()),
+                        overflow_mask,
                         |window| {
                             let hitbox = if self.should_insert_hitbox(&style, window, cx) {
-                                Some(window.insert_hitbox(bounds, self.hitbox_behavior))
+                                Some(window.insert_hover_hitbox(bounds, self.hitbox_behavior, self.hover_owner))
                             } else {
                                 None
                             };
@@ -2305,6 +2360,11 @@ impl Interactivity {
             || self.tracked_focus_handle.is_some()
             || self.hover_style.is_some()
             || self.group_hover_style.is_some()
+            // `.active(..)` reads `clicked_state`, which `paint_mouse_listeners` only
+            // maintains when a hitbox exists. Without this, an active style silently
+            // did nothing unless the element also had a click listener or a hover style.
+            || self.active_style.is_some()
+            || self.group_active_style.is_some()
             || self.hover_listener.is_some()
             || !self.mouse_up_listeners.is_empty()
             || !self.mouse_pressure_listeners.is_empty()
@@ -2319,6 +2379,7 @@ impl Interactivity {
             || !self.drop_listeners.is_empty()
             || !self.drag_over_styles.is_empty()
             || self.tooltip_builder.is_some()
+            || self.capture_pointer
             || window.is_inspector_picking(cx)
     }
 
@@ -2329,11 +2390,6 @@ impl Interactivity {
         window: &mut Window,
         _cx: &mut App,
     ) -> Point<Pixels> {
-        fn round_to_two_decimals(pixels: Pixels) -> Pixels {
-            const ROUNDING_FACTOR: f32 = 100.0;
-            (pixels * ROUNDING_FACTOR).round() / ROUNDING_FACTOR
-        }
-
         if let Some(scroll_offset) = self.scroll_offset.as_ref() {
             let mut scroll_to_bottom = false;
             let mut tracked_scroll_handle = self
@@ -2345,19 +2401,7 @@ impl Interactivity {
                 scroll_to_bottom = mem::take(&mut scroll_handle_state.scroll_to_bottom);
             }
 
-            let rem_size = window.rem_size();
-            let padding = style.padding.to_pixels(bounds.size.into(), rem_size);
-            let padding_size = size(padding.left + padding.right, padding.top + padding.bottom);
-            // The floating point values produced by Taffy and ours often vary
-            // slightly after ~5 decimal places. This can lead to cases where after
-            // subtracting these, the container becomes scrollable for less than
-            // 0.00000x pixels. As we generally don't benefit from a precision that
-            // high for the maximum scroll, we round the scroll max to 2 decimal
-            // places here.
-            let padded_content_size = self.content_size + padding_size;
-            let scroll_max = Point::from(padded_content_size - bounds.size)
-                .map(round_to_two_decimals)
-                .max(&Default::default());
+            let scroll_max = self.scroll_max(bounds, style, window);
             // Clamp scroll offset in case scroll max is smaller now (e.g., if children
             // were removed or the bounds became larger).
             let mut scroll_offset = scroll_offset.borrow_mut();
@@ -2405,7 +2449,14 @@ impl Interactivity {
                 let mut element_state =
                     element_state.map(|element_state| element_state.unwrap_or_default());
 
-                let style = self.compute_style_internal(hitbox, element_state.as_mut(), window, cx);
+                let mut style = self.compute_style_internal(hitbox, element_state.as_mut(), window, cx);
+                let koko_fade = self.color_transition.and_then(|transition| {
+                    let hovered = self.hover_style.is_some() && !cx.has_active_drag() && hitbox.is_some_and(|hitbox| hitbox.is_hovered(window));
+                    let pressed = self.active_style.is_some()
+                        && element_state.as_ref().and_then(|state| state.clicked_state.as_ref()).is_some_and(|state| state.borrow().element);
+                    let state = element_state.as_mut()?;
+                    crate::window::koko_color_fade(transition, &mut state.color_fade, &mut style, &self.base_style, hovered, pressed)
+                });
 
                 #[cfg(any(feature = "test-support", test))]
                 if let Some(debug_selector) = &self.debug_selector {
@@ -2421,16 +2472,21 @@ impl Interactivity {
                     return ((), element_state);
                 }
 
+                if let Some(listener) = self.paint_bounds_listener.take() {
+                    listener(bounds, window, cx);
+                }
+
                 let mut tab_group = None;
                 if self.tab_group {
                     tab_group = self.tab_index;
                 }
 
                 window.with_element_opacity(style.opacity, |window| {
-                    style.paint(bounds, window, cx, |window: &mut Window, cx: &mut App| {
+                    window.koko_paint_style_with_fade(&style, koko_fade, bounds, cx, |window: &mut Window, cx: &mut App| {
                         window.with_text_style(style.text_style().cloned(), |window| {
+                            let overflow_mask = window.rounded_overflow_mask(&style, bounds);
                             window.with_content_mask(
-                                style.overflow_mask(bounds, window.rem_size()),
+                                overflow_mask,
                                 |window| {
                                     window.with_tab_group(tab_group, |window| {
                                         // Register the container's own focus handle *inside* its
@@ -2678,6 +2734,18 @@ impl Interactivity {
             })
         }
 
+        if self.capture_pointer {
+            let hitbox = hitbox.clone();
+            window.on_mouse_event(move |event: &MouseDownEvent, phase, window, _cx| {
+                if phase == DispatchPhase::Bubble
+                    && event.button == MouseButton::Left
+                    && hitbox.is_hovered(window)
+                {
+                    window.capture_pointer(hitbox.id);
+                }
+            });
+        }
+
         for listener in self.mouse_up_listeners.drain(..) {
             let hitbox = hitbox.clone();
             window.on_mouse_event(move |event: &MouseUpEvent, phase, window, cx| {
@@ -2733,6 +2801,21 @@ impl Interactivity {
             });
             let current_view = window.current_view();
 
+            window.on_hover_reconcile({
+                let hitbox = hitbox.clone();
+                let hover_state = hover_state.clone();
+                move |event: &crate::window::HoverReconcileEvent, phase, window, cx| {
+                    if phase != DispatchPhase::Capture { return; }
+                    if event.retired && hover_state.as_ref().is_none_or(|state| !state.borrow().element) { return; }
+                    let Some(hovered) = event.hovered(&hitbox, window) else { return };
+                    if let Some(state) = &hover_state {
+                        if state.borrow().element != hovered {
+                            state.borrow_mut().element = hovered;
+                            window.defer(cx, move |_, cx| cx.notify(current_view));
+                        }
+                    }
+                }
+            });
             window.on_mouse_event(move |_: &MouseMoveEvent, phase, window, cx| {
                 let hovered = hitbox.is_hovered(window);
                 let was_hovered = hover_state
@@ -3038,6 +3121,26 @@ impl Interactivity {
                     }
                 }
 
+                window.on_hover_reconcile({
+                    let update_hover = update_hover.clone();
+                    let hitbox = hitbox.clone();
+                    let was_hovered = was_hovered.clone();
+                    let has_mouse_down = has_mouse_down.clone();
+                    move |event: &crate::window::HoverReconcileEvent, phase, window, cx| {
+                        if phase != DispatchPhase::Bubble { return; }
+                        if event.retired && !*was_hovered.borrow() { return; }
+                        let Some(hovered) = event.hovered(&hitbox, window) else { return };
+                        // Preserve a pressed owner still under the pointer,
+                        // like ordinary GPUI paint. A press alone must not
+                        // synthesize leave and cancel pending JS row drags.
+                        if !event.retired && hovered && has_mouse_down.borrow().is_some() { return; }
+                        let hovered = hovered && !cx.has_active_drag();
+                        if hovered != *was_hovered.borrow() {
+                            let update_hover = update_hover.clone();
+                            window.defer(cx, move |window, cx| update_hover(hovered, window, cx));
+                        }
+                    }
+                });
                 window.on_mouse_event({
                     let update_hover = update_hover.clone();
                     let hitbox = hitbox.clone();
@@ -3192,6 +3295,28 @@ impl Interactivity {
         }
     }
 
+    /// How far the content can scroll inside `bounds`.
+    fn scroll_max(&self, bounds: Bounds<Pixels>, style: &Style, window: &Window) -> Point<Pixels> {
+        fn round_to_two_decimals(pixels: Pixels) -> Pixels {
+            const ROUNDING_FACTOR: f32 = 100.0;
+            (pixels * ROUNDING_FACTOR).round() / ROUNDING_FACTOR
+        }
+
+        let rem_size = window.rem_size();
+        let padding = style.padding.to_pixels(bounds.size.into(), rem_size);
+        let padding_size = size(padding.left + padding.right, padding.top + padding.bottom);
+        // The floating point values produced by Taffy and ours often vary
+        // slightly after ~5 decimal places. This can lead to cases where after
+        // subtracting these, the container becomes scrollable for less than
+        // 0.00000x pixels. As we generally don't benefit from a precision that
+        // high for the maximum scroll, we round the scroll max to 2 decimal
+        // places here.
+        let padded_content_size = self.content_size + padding_size;
+        Point::from(padded_content_size - bounds.size)
+            .map(round_to_two_decimals)
+            .max(&Default::default())
+    }
+
     fn paint_scroll_listener(
         &self,
         hitbox: &Hitbox,
@@ -3200,6 +3325,10 @@ impl Interactivity {
         _cx: &mut App,
     ) {
         if let Some(scroll_offset) = self.scroll_offset.clone() {
+            // Koko: wheel latching (`window/scroll_latch.rs`). The offset cell lives as long as the scroller, so its
+            // address names it across frames.
+            let latch_key = Rc::as_ptr(&scroll_offset) as *const () as usize;
+            let scroll_max = self.scroll_max(hitbox.bounds, style, window);
             let ongoing_scroll = self.ongoing_scroll.clone();
             let overflow = style.overflow;
             let allow_concurrent_scroll = style.allow_concurrent_scroll;
@@ -3208,7 +3337,9 @@ impl Interactivity {
             let hitbox = hitbox.clone();
             let current_view = window.current_view();
             window.on_mouse_event(move |event: &ScrollWheelEvent, phase, window, cx| {
-                if phase == DispatchPhase::Bubble && hitbox.should_handle_scroll(window) {
+                if phase == DispatchPhase::Bubble
+                    && (hitbox.should_handle_scroll(window) || window.scroll_latched_to(latch_key))
+                {
                     let mut scroll_offset = scroll_offset.borrow_mut();
                     let old_scroll_offset = *scroll_offset;
                     let mut delta = event.delta.pixel_delta(line_height);
@@ -3246,6 +3377,11 @@ impl Interactivity {
                         } else {
                             delta_x = Pixels::ZERO;
                         }
+                    }
+                    let delta = point(delta_x, delta_y);
+                    let can_scroll = crate::window::scroll_offset_can_move(*scroll_offset, scroll_max, delta);
+                    if !window.latch_scroll(latch_key, delta, can_scroll) {
+                        return;
                     }
                     scroll_offset.y += delta_y;
                     scroll_offset.x += delta_x;
@@ -3492,6 +3628,7 @@ pub struct InteractiveElementState {
     pub(crate) scroll_offset: Option<Rc<RefCell<Point<Pixels>>>>,
     ongoing_scroll: Option<Rc<RefCell<OngoingScroll>>>,
     pub(crate) active_tooltip: Option<Rc<RefCell<Option<ActiveTooltip>>>>,
+    pub(crate) color_fade: Option<crate::window::ColorFadeState>,
 }
 
 /// Whether or not the element or a group that contains it is clicked by the mouse.
@@ -4248,10 +4385,13 @@ impl ScrollHandle {
 mod tests {
     use super::*;
     use crate::{
-        AnyWindowHandle, AppContext as _, Context, InputEvent, Keystroke, MouseMoveEvent,
-        TestAppContext, canvas, util::FluentBuilder as _,
+        AnyWindowHandle, AppContext as _, Context, InputEvent, Keystroke, Modifiers, MouseMoveEvent,
+        TestAppContext, canvas, svg, util::FluentBuilder as _,
     };
-    use std::{cell::Cell, rc::Weak};
+    use std::{
+        cell::{Cell, RefCell},
+        rc::Weak,
+    };
 
     struct GroupHoverTestView {
         render_count: Rc<Cell<usize>>,
@@ -4467,6 +4607,203 @@ mod tests {
         })
         .unwrap();
         assert_eq!(*hover_transitions.borrow(), [true]);
+    }
+
+    struct ActiveStyleTestView {
+        painted_width: Rc<Cell<Pixels>>,
+    }
+
+    impl Render for ActiveStyleTestView {
+        fn render(&mut self, _window: &mut Window, _cx: &mut Context<Self>) -> impl IntoElement {
+            let painted_width = self.painted_width.clone();
+            div().relative().size_full().child(
+                div()
+                    .id("active-target")
+                    .absolute()
+                    .top_0()
+                    .left_0()
+                    .size(px(10.))
+                    .active(|style| style.size(px(20.)))
+                    .child(canvas(
+                        move |bounds, _, _| painted_width.set(bounds.size.width),
+                        |_, _, _, _| {},
+                    )),
+            )
+        }
+    }
+
+    #[gpui::test]
+    fn active_styles_apply_without_a_click_listener(cx: &mut TestAppContext) {
+        let painted_width = Rc::new(Cell::new(px(0.)));
+        let window = cx.add_window({
+            let painted_width = painted_width.clone();
+            move |_, _| ActiveStyleTestView { painted_width }
+        });
+        let any_window = AnyWindowHandle::from(window);
+        let mouse_position = point(px(5.), px(5.));
+
+        cx.update_window(any_window, |_, window, cx| {
+            window.draw(cx).clear(cx);
+            window.simulate_mouse_move(mouse_position, cx);
+            window.draw(cx).clear(cx);
+        })
+        .unwrap();
+        assert_eq!(painted_width.get(), px(10.));
+
+        cx.update_window(any_window, |_, window, cx| {
+            window.dispatch_event(
+                MouseDownEvent {
+                    position: mouse_position,
+                    button: MouseButton::Left,
+                    modifiers: Default::default(),
+                    click_count: 1,
+                    first_mouse: false,
+                }
+                .to_platform_input(),
+                cx,
+            );
+            window.draw(cx).clear(cx);
+        })
+        .unwrap();
+        assert_eq!(painted_width.get(), px(20.));
+
+        cx.update_window(any_window, |_, window, cx| {
+            window.dispatch_event(
+                MouseUpEvent {
+                    position: mouse_position,
+                    button: MouseButton::Left,
+                    modifiers: Default::default(),
+                    click_count: 1,
+                }
+                .to_platform_input(),
+                cx,
+            );
+            window.draw(cx).clear(cx);
+        })
+        .unwrap();
+        assert_eq!(painted_width.get(), px(10.));
+    }
+
+    struct PaintedBoundsTestView {
+        hidden: bool,
+        recorded: Rc<RefCell<Vec<Bounds<Pixels>>>>,
+    }
+
+    impl Render for PaintedBoundsTestView {
+        fn render(&mut self, _window: &mut Window, _cx: &mut Context<Self>) -> impl IntoElement {
+            let recorded = self.recorded.clone();
+            div().relative().size_full().child(
+                svg()
+                    .absolute()
+                    .top(px(4.))
+                    .left(px(8.))
+                    .size(px(16.))
+                    .when(self.hidden, |this| this.invisible())
+                    .on_painted(move |bounds, _, _| recorded.borrow_mut().push(bounds)),
+            )
+        }
+    }
+
+    #[gpui::test]
+    fn on_painted_reports_the_bounds_of_a_leaf_element(cx: &mut TestAppContext) {
+        let recorded = Rc::new(RefCell::new(Vec::new()));
+        let window = cx.add_window({
+            let recorded = recorded.clone();
+            move |_, _| PaintedBoundsTestView {
+                hidden: false,
+                recorded,
+            }
+        });
+        let any_window = AnyWindowHandle::from(window);
+
+        cx.update_window(any_window, |_, window, cx| window.draw(cx).clear(cx))
+            .unwrap();
+
+        // A draw can repaint, so only the reported geometry is asserted here,
+        // not the call count.
+        let last = *recorded
+            .borrow()
+            .last()
+            .expect("the listener ran at least once");
+        assert_eq!(last.origin, point(px(8.), px(4.)));
+        assert_eq!(last.size, size(px(16.), px(16.)));
+
+        window
+            .update(cx, |view, _, cx| {
+                view.hidden = true;
+                cx.notify();
+            })
+            .unwrap();
+        recorded.borrow_mut().clear();
+        cx.update_window(any_window, |_, window, cx| window.draw(cx).clear(cx))
+            .unwrap();
+        assert!(
+            recorded.borrow().is_empty(),
+            "a hidden element paints nothing and must report no bounds"
+        );
+    }
+
+    struct HoverProbeView {
+        hovered: Rc<Cell<bool>>,
+    }
+
+    impl Render for HoverProbeView {
+        fn render(&mut self, _window: &mut Window, _cx: &mut Context<Self>) -> impl IntoElement {
+            let hovered = self.hovered.clone();
+            div().size_full().child(
+                canvas(
+                    |bounds, window, _| window.insert_hitbox(bounds, HitboxBehavior::Normal),
+                    move |_, hitbox, window, _| hovered.set(hitbox.is_hovered(window)),
+                )
+                .size_full(),
+            )
+        }
+    }
+
+    #[gpui::test]
+    fn pointer_leaving_the_window_hovers_nothing(cx: &mut TestAppContext) {
+        let hovered = Rc::new(Cell::new(false));
+        let window = cx.add_window({
+            let hovered = hovered.clone();
+            move |_, _| HoverProbeView { hovered }
+        });
+        let any_window = AnyWindowHandle::from(window);
+        let inside = point(px(5.), px(5.));
+        let draw = |cx: &mut TestAppContext| {
+            cx.update_window(any_window, |_, window, cx| window.draw(cx).clear(cx))
+                .unwrap()
+        };
+
+        cx.update_window(any_window, |_, window, cx| {
+            window.draw(cx).clear(cx);
+            window.simulate_mouse_move(inside, cx);
+        })
+        .unwrap();
+        draw(cx);
+        assert!(hovered.get(), "the pointer is over the element");
+
+        // The platform sends no final move: the last position inside stays put.
+        cx.update_window(any_window, |_, window, cx| {
+            window.dispatch_event(
+                MouseExitEvent {
+                    position: inside,
+                    pressed_button: None,
+                    modifiers: Default::default(),
+                }
+                .to_platform_input(),
+                cx,
+            );
+        })
+        .unwrap();
+        draw(cx);
+        assert!(!hovered.get(), "an exited pointer hovers nothing");
+
+        cx.update_window(any_window, |_, window, cx| {
+            window.simulate_mouse_move(inside, cx);
+        })
+        .unwrap();
+        draw(cx);
+        assert!(hovered.get(), "moving back in hovers again");
     }
 
     struct TestTooltipView;
@@ -5200,5 +5537,94 @@ mod tests {
         assert_eq!(bounds("cell-0").origin.x, px(0.));
         assert_eq!(bounds("cell-1").origin.x, px(100.));
         assert_eq!(bounds("cell-2").origin.x, px(300.));
+    }
+
+    struct PointerCaptureView {
+        removed: bool,
+        events: Rc<RefCell<Vec<&'static str>>>,
+    }
+
+    impl Render for PointerCaptureView {
+        fn render(&mut self, _window: &mut Window, _cx: &mut Context<Self>) -> impl IntoElement {
+            let events = self.events.clone();
+            if self.removed {
+                return div().size_full().child(
+                    div()
+                        .id("other")
+                        .w(px(200.))
+                        .h(px(40.))
+                        .on_mouse_move({
+                            let events = events.clone();
+                            move |_, _, _| events.borrow_mut().push("other-move")
+                        })
+                        .on_mouse_up(MouseButton::Left, {
+                            let events = events.clone();
+                            move |_, _, _| events.borrow_mut().push("other-up")
+                        }),
+                );
+            }
+            div().size_full().child(
+                div()
+                    .id("handle")
+                    .w(px(80.))
+                    .h(px(40.))
+                    .capture_pointer()
+                    .on_mouse_down(MouseButton::Left, {
+                        let events = events.clone();
+                        move |_, _, _| events.borrow_mut().push("down")
+                    })
+                    .on_mouse_move({
+                        let events = events.clone();
+                        move |_, _, _| events.borrow_mut().push("handle-move")
+                    })
+                    .on_mouse_up(MouseButton::Left, {
+                        let events = events.clone();
+                        move |_, _, _| events.borrow_mut().push("handle-up")
+                    }),
+            )
+        }
+    }
+
+    #[gpui::test]
+    fn pointer_capture_keeps_move_and_up_outside_bounds(cx: &mut TestAppContext) {
+        let events = Rc::new(RefCell::new(Vec::new()));
+        let (_view, cx) = cx.add_window_view({
+            let events = events.clone();
+            move |_, _| PointerCaptureView {
+                removed: false,
+                events,
+            }
+        });
+        cx.simulate_mouse_down(point(px(10.), px(10.)), MouseButton::Left, Modifiers::none());
+        cx.simulate_mouse_move(point(px(200.), px(10.)), MouseButton::Left, Modifiers::none());
+        cx.simulate_mouse_up(point(px(200.), px(10.)), MouseButton::Left, Modifiers::none());
+        assert_eq!(
+            events.borrow().as_slice(),
+            ["down", "handle-move", "handle-up"]
+        );
+    }
+
+    #[gpui::test]
+    fn pointer_capture_releases_when_element_is_not_painted(cx: &mut TestAppContext) {
+        let events = Rc::new(RefCell::new(Vec::new()));
+        let (view, cx) = cx.add_window_view({
+            let events = events.clone();
+            move |_, _| PointerCaptureView {
+                removed: false,
+                events,
+            }
+        });
+        cx.simulate_mouse_down(point(px(10.), px(10.)), MouseButton::Left, Modifiers::none());
+        view.update(cx, |view, cx| {
+            view.removed = true;
+            cx.notify();
+        });
+        cx.run_until_parked();
+        cx.simulate_mouse_move(point(px(10.), px(10.)), MouseButton::Left, Modifiers::none());
+        cx.simulate_mouse_up(point(px(10.), px(10.)), MouseButton::Left, Modifiers::none());
+        assert_eq!(
+            events.borrow().as_slice(),
+            ["down", "other-move", "other-up"]
+        );
     }
 }

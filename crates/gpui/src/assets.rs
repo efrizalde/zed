@@ -9,6 +9,19 @@ use std::{
     sync::atomic::{AtomicUsize, Ordering::SeqCst},
 };
 
+static MEMORY_GPU: [std::sync::atomic::AtomicU64; 6] = [const { std::sync::atomic::AtomicU64::new(0) }; 6];
+/// Diagnostic gauges: Metal allocated bytes, instance target/cached bytes,
+/// atlas textures, path intermediate and backdrop scratch.
+pub fn memory_debug_stats() -> [u64; 6] {
+    let mut values = [0; 6];
+    for (value, gauge) in values.iter_mut().zip(MEMORY_GPU.iter()) { *value = gauge.load(std::sync::atomic::Ordering::Relaxed); }
+    values
+}
+/// Record renderer diagnostics only when KOKO_MEMORY_COUNTERS is enabled.
+pub fn record_memory_gpu(values: [u64; 6]) {
+    for (gauge, value) in MEMORY_GPU.iter().zip(values) { gauge.store(value, std::sync::atomic::Ordering::Relaxed); }
+}
+
 /// A source of assets for this app to use.
 pub trait AssetSource: 'static + Send + Sync {
     /// Load the given asset from the source path.
@@ -66,6 +79,12 @@ impl RenderImage {
             scale_factor: 1.0,
             data: data.into(),
         }
+    }
+
+    /// Create a single-frame image from tightly packed BGRA pixels.
+    pub fn from_bgra(width: u32, height: u32, bytes: Vec<u8>) -> Option<Self> {
+        let buffer = image::RgbaImage::from_raw(width, height, bytes)?;
+        Some(Self::new(if image_frame_move_enabled() { SmallVec::from_buf([Frame::new(buffer)]) } else { SmallVec::from_elem(Frame::new(buffer), 1) }))
     }
 
     /// Convert this image into a byte slice.
@@ -130,4 +149,22 @@ mod tests {
         assert_eq!(image.delay(0), Delay::from_numer_denom_ms(100, 1));
         let _ = format!("{image:?}");
     }
+
+    #[test]
+    fn constructs_an_image_from_bgra_bytes() {
+        let bytes = vec![0x10, 0x20, 0x30, 0xff, 0xaa, 0xbb, 0xcc, 0xff];
+        let expected = bytes.clone();
+        let buffer_ptr = bytes.as_ptr();
+        let image = RenderImage::from_bgra(2, 1, bytes).expect("valid BGRA image");
+        assert_eq!(image.as_bytes(0).unwrap().as_ptr(), buffer_ptr, "RenderImage must take ownership without copying pixels");
+        assert_eq!(image.size(0), size(DevicePixels(2), DevicePixels(1)));
+        assert_eq!(image.as_bytes(0), Some(expected.as_slice()));
+        assert!(RenderImage::from_bgra(2, 1, vec![0; 4]).is_none());
+    }
+}
+
+// Same-binary allocation-copy control; normal paints share Arc<RenderImage>.
+pub(crate) fn image_frame_move_enabled() -> bool {
+    static ENABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ENABLED.get_or_init(|| std::env::var("KOKO_IMAGE_FRAME_MOVE").as_deref() != Ok("0"))
 }

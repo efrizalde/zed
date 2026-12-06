@@ -14,6 +14,7 @@ mod app;
 mod arena;
 mod asset_cache;
 mod assets;
+pub mod backdrop_kernel;
 mod bounds_tree;
 mod color;
 /// The default colors used by GPUI.
@@ -32,19 +33,14 @@ mod input;
 mod inspector;
 mod interactive;
 mod key_dispatch;
+mod code_frame;
+pub use code_frame::set_code_memory_collector;
 mod keymap;
 mod path_builder;
 mod platform;
 pub mod prelude;
 /// Profiling utilities for task, frame, and thread performance tracking.
 pub mod profiler;
-#[cfg(any(
-    test,
-    target_os = "windows",
-    target_os = "linux",
-    target_family = "wasm",
-    feature = "test-support"
-))]
 #[expect(missing_docs)]
 pub mod queue;
 mod scene;
@@ -145,7 +141,6 @@ pub use keymap::*;
 pub use path_builder::*;
 pub use platform::*;
 pub use profiler::*;
-#[cfg(any(target_os = "windows", target_os = "linux", target_family = "wasm"))]
 pub use queue::{PriorityQueueReceiver, PriorityQueueSender};
 pub use refineable::*;
 pub use scene::*;

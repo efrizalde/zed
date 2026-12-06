@@ -274,6 +274,16 @@ impl Element for Img {
         self.interactivity.source_location()
     }
 
+    fn a11y_role(&self) -> Option<accesskit::Role> {
+        self.interactivity
+            .override_role
+            .filter(|role| *role != accesskit::Role::GenericContainer)
+    }
+
+    fn write_a11y_info(&self, node: &mut accesskit::Node) {
+        self.interactivity.write_a11y_info(node);
+    }
+
     fn request_layout(
         &mut self,
         global_id: Option<&GlobalElementId>,
@@ -571,6 +581,23 @@ impl ImageSource {
             ImageSource::Render(data) => Some(Ok(data.to_owned())),
             ImageSource::Image(data) => window.get_asset::<AssetLogger<ImageDecoder>>(data, cx),
         }
+    }
+
+    /// Inspect decoded pixels without triggering I/O or decode.
+    pub fn cached_image(&self, cx: &App) -> Option<Arc<RenderImage>> {
+        match self {
+            Self::Resource(resource) => cx.peek_asset::<ImgResourceLoader>(resource).and_then(Result::ok),
+            Self::Image(data) => cx.peek_asset::<AssetLogger<ImageDecoder>>(data).and_then(Result::ok),
+            Self::Render(data) => Some(data.clone()),
+            Self::Custom(_) => None,
+        }
+    }
+
+    /// Release the asset task and all windows' decoded image atlas tiles.
+    pub fn evict(&self, window: Option<&mut Window>, cx: &mut App) {
+        let image = self.cached_image(cx);
+        self.remove_asset(cx);
+        if let Some(image) = image { cx.drop_image(image, window); }
     }
 
     /// Remove this image source from the asset system
@@ -979,5 +1006,13 @@ mod tests {
                 .id(TEST_IMG_ID)
                 .into_any_element()
         });
+    }
+}
+
+impl ImageSource {
+    /// Koko: `Some(true)` once the source has decoded, `Some(false)` if it failed, `None` while it loads (this
+    /// registers the window for a redraw when it lands, like `Img` does).
+    pub fn koko_loaded(&self, window: &mut Window, cx: &mut App) -> Option<bool> {
+        self.use_data(None, window, cx).map(|result| result.is_ok())
     }
 }

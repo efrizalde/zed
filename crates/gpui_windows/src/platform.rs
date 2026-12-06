@@ -360,6 +360,12 @@ fn translate_accelerator(msg: &MSG) -> Option<()> {
     if msg.message != WM_KEYDOWN && msg.message != WM_SYSKEYDOWN {
         return None;
     }
+    // Only GPUI's own windows answer WM_GPUI_KEYDOWN. Any other window on this thread (an embedded WebView2's input
+    // window, apps/gpuix/WEBVIEW-PLATFORMS.md) returns 0 for an unknown message, which would read as "handled" and
+    // drop the key before TranslateMessage/DispatchMessage: typing into the page would never arrive.
+    if !is_gpui_window(msg.hwnd) {
+        return None;
+    }
 
     let result = unsafe {
         SendMessageW(
@@ -370,6 +376,13 @@ fn translate_accelerator(msg: &MSG) -> Option<()> {
         )
     };
     (result.0 == 0).then_some(())
+}
+
+fn is_gpui_window(hwnd: HWND) -> bool {
+    let mut class = [0u16; 64];
+    let length = unsafe { GetClassNameW(hwnd, &mut class) } as usize;
+    let expected = unsafe { WINDOW_CLASS_NAME.as_wide() };
+    length > 0 && class[..length] == *expected
 }
 
 fn encode_restart_arguments(arguments: &[OsString]) -> OsString {
@@ -585,6 +598,17 @@ impl Platform for WindowsPlatform {
 
     fn window_appearance(&self) -> WindowAppearance {
         system_appearance().log_err().unwrap_or_default()
+    }
+
+    /// Koko: sets every window's `DWMWA_USE_IMMERSIVE_DARK_MODE` (title bar, Mica and Acrylic tint) to the app's theme,
+    /// and keeps it there when the system theme changes. Unlike macOS, `window_appearance` and the windows' `appearance`
+    /// keep reporting the system's, which is what an app's "follow the system" theme reads.
+    fn set_window_appearance(&self, appearance: Option<WindowAppearance>) {
+        set_dwm_appearance_override(appearance);
+        let system = self.window_appearance();
+        for handle in self.raw_window_handles.read().iter() {
+            configure_dwm_dark_mode(handle.as_raw(), dwm_appearance(system));
+        }
     }
 
     fn open_url(&self, url: &str) {

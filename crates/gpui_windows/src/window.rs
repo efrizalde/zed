@@ -6,7 +6,7 @@ use std::{
     path::PathBuf,
     rc::{Rc, Weak},
     str::FromStr,
-    sync::{Arc, Once, atomic::AtomicBool},
+    sync::{Arc, Once, OnceLock, atomic::AtomicBool},
     time::{Duration, Instant},
 };
 
@@ -45,7 +45,7 @@ impl std::ops::Deref for WindowsWindow {
 pub struct WindowsWindowState {
     pub origin: Cell<Point<Pixels>>,
     pub logical_size: Cell<Size<Pixels>>,
-    pub min_size: Option<Size<Pixels>>,
+    pub min_size: Cell<Option<Size<Pixels>>>,
     pub fullscreen_restore_bounds: Cell<Bounds<Pixels>>,
     pub border_offset: WindowBorderOffset,
     pub appearance: Cell<WindowAppearance>,
@@ -77,6 +77,8 @@ pub struct WindowsWindowState {
     /// Shared with [`WindowsPlatformState::cursor_visible`].
     pub cursor_visible: Arc<AtomicBool>,
     pub nc_button_pressed: Cell<Option<u32>>,
+    /// The `WM_NCHITTEST` point while its hit test runs (logical, window coordinates).
+    pub hit_test_point: Cell<Option<Point<Pixels>>>,
 
     pub display: Cell<WindowsDisplay>,
     /// Flag to instruct the `VSyncProvider` thread to invalidate the directx devices
@@ -164,7 +166,7 @@ impl WindowsWindowState {
             background_appearance: Cell::new(WindowBackgroundAppearance::Opaque),
             scale_factor: Cell::new(scale_factor),
             restore_from_minimized: Cell::new(restore_from_minimized),
-            min_size,
+            min_size: Cell::new(min_size),
             callbacks,
             input_handler: Cell::new(input_handler),
             ime_enabled: Cell::new(true),
@@ -178,6 +180,7 @@ impl WindowsWindowState {
             current_cursor: Cell::new(current_cursor),
             cursor_visible,
             nc_button_pressed: Cell::new(nc_button_pressed),
+            hit_test_point: Cell::new(None),
             display: Cell::new(display),
             fullscreen: Cell::new(fullscreen),
             initial_placement: Cell::new(initial_placement),
@@ -550,7 +553,7 @@ impl WindowsWindow {
 
         register_drag_drop(&this)?;
         set_non_rude_hwnd(hwnd, true);
-        configure_dwm_dark_mode(hwnd, appearance);
+        configure_dwm_dark_mode(hwnd, dwm_appearance(appearance));
         this.state.border_offset.update(hwnd)?;
         let placement =
             retrieve_window_placement(hwnd, display, params.bounds, &this.state.border_offset)?;
@@ -675,6 +678,14 @@ impl PlatformWindow for WindowsWindow {
         logical_point(point.x as f32, point.y as f32, scale_factor)
     }
 
+    fn hit_test_position(&self) -> Point<Pixels> {
+        self.0
+            .state
+            .hit_test_point
+            .get()
+            .unwrap_or_else(|| self.mouse_position())
+    }
+
     fn modifiers(&self) -> Modifiers {
         current_modifiers()
     }
@@ -758,10 +769,8 @@ impl PlatformWindow for WindowsWindow {
                     config.pButtons = buttons.as_ptr();
 
                     config.pfCallback = None;
-                    let mut res = std::mem::zeroed();
-                    let _ = TaskDialogIndirect(&config, Some(&mut res), None, None)
-                        .context("unable to create task dialog")
-                        .log_err();
+                    let mut res = 0i32;
+                    let _ = task_dialog_indirect(&config, &mut res).log_err();
 
                     if let Some(clicked) =
                         button_id_map.iter().position(|&button_id| button_id == res)
@@ -866,6 +875,11 @@ impl PlatformWindow for WindowsWindow {
         true
     }
 
+    fn set_min_size(&self, size: Option<Size<Pixels>>) {
+        // Read by WM_GETMINMAXINFO on the next size change.
+        self.state.min_size.set(size);
+    }
+
     fn set_title(&mut self, title: &str) {
         unsafe { SetWindowTextW(self.0.hwnd, &HSTRING::from(title)) }
             .inspect_err(|e| log::error!("Set title failed: {e}"))
@@ -876,8 +890,28 @@ impl PlatformWindow for WindowsWindow {
         self.state.background_appearance.set(background_appearance);
         let hwnd = self.0.hwnd;
 
-        // using Dwm APIs for Mica and MicaAlt backdrops.
-        // others follow the set_window_composition_attribute approach
+        // Koko: Windows 11 22H2+ system backdrops through DWM (DWMSBT_*), drawn behind the composition swap chain's
+        // transparent pixels once the frame extends over the client area. Blurred is Acrylic there (the accent blur
+        // lags while the window moves); older builds keep SetWindowCompositionAttribute. Each mode clears the other
+        // mechanism, so switching between them leaves no stale backdrop.
+        let system_backdrops = system_backdrops_supported();
+        let system_backdrop = match background_appearance {
+            WindowBackgroundAppearance::Blurred if system_backdrops => Some(3), // DWMSBT_TRANSIENTWINDOW: Acrylic
+            WindowBackgroundAppearance::MicaBackdrop => Some(2), // DWMSBT_MAINWINDOW: Mica
+            WindowBackgroundAppearance::MicaAltBackdrop => Some(4), // DWMSBT_TABBEDWINDOW: Mica Alt
+            _ => None,
+        };
+        if system_backdrops {
+            dwm_set_window_composition_attribute(hwnd, system_backdrop.unwrap_or(1)); // DWMSBT_NONE
+            // The frame is left alone: a DirectComposition window shows the backdrop without the extension (identical
+            // pixels on a real Windows 11 desktop), and the extension makes DWM paint its own caption glyphs over the
+            // app's title bar. KOKO_DWM_EXTEND_FRAME=1 extends it, the control for a DWM that needs it.
+            static EXTEND: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+            let extend = *EXTEND.get_or_init(|| std::env::var("KOKO_DWM_EXTEND_FRAME").is_ok_and(|value| value == "1"));
+            let extent = if system_backdrop.is_some() && extend { -1 } else { 0 };
+            let margins = MARGINS { cxLeftWidth: extent, cxRightWidth: extent, cyTopHeight: extent, cyBottomHeight: extent };
+            unsafe { DwmExtendFrameIntoClientArea(hwnd, &margins) }.log_err();
+        }
         match background_appearance {
             WindowBackgroundAppearance::Opaque => {
                 set_window_composition_attribute(hwnd, None, 0);
@@ -885,22 +919,29 @@ impl PlatformWindow for WindowsWindow {
             WindowBackgroundAppearance::Transparent => {
                 set_window_composition_attribute(hwnd, None, 2);
             }
-            WindowBackgroundAppearance::Blurred => {
+            WindowBackgroundAppearance::Blurred if !system_backdrops => {
                 set_window_composition_attribute(hwnd, Some((0, 0, 0, 0)), 4);
             }
-            WindowBackgroundAppearance::MicaBackdrop => {
-                // DWMSBT_MAINWINDOW => MicaBase
-                dwm_set_window_composition_attribute(hwnd, 2);
-            }
-            WindowBackgroundAppearance::MicaAltBackdrop => {
-                // DWMSBT_TABBEDWINDOW => MicaAlt
-                dwm_set_window_composition_attribute(hwnd, 4);
+            WindowBackgroundAppearance::Blurred
+            | WindowBackgroundAppearance::MicaBackdrop
+            | WindowBackgroundAppearance::MicaAltBackdrop => {
+                set_window_composition_attribute(hwnd, None, 0);
             }
         }
     }
 
     fn minimize(&self) {
         unsafe { ShowWindowAsync(self.0.hwnd, SW_MINIMIZE).ok().log_err() };
+    }
+
+    fn show_window_menu(&self, position: Point<Pixels>) {
+        let scale_factor = self.state.scale_factor.get();
+        let mut point = POINT {
+            x: (position.x.as_f32() * scale_factor).round() as i32,
+            y: (position.y.as_f32() * scale_factor).round() as i32,
+        };
+        unsafe { ClientToScreen(self.0.hwnd, &mut point).ok().log_err() };
+        show_system_menu(self.0.hwnd, point);
     }
 
     fn zoom(&self) {
@@ -1009,6 +1050,10 @@ impl PlatformWindow for WindowsWindow {
 
     fn gpu_specs(&self) -> Option<GpuSpecs> {
         self.state.renderer.borrow().gpu_specs().log_err()
+    }
+
+    fn backdrop_filter_supported(&self) -> bool {
+        backdrop_filter_enabled()
     }
 
     fn update_ime_position(&self, bounds: Bounds<Pixels>) {
@@ -1371,7 +1416,7 @@ enum WindowOpenState {
     Windowed,
 }
 
-const WINDOW_CLASS_NAME: PCWSTR = w!("Zed::Window");
+pub(crate) const WINDOW_CLASS_NAME: PCWSTR = w!("Zed::Window");
 
 fn register_window_class(icon_handle: HICON) {
     static ONCE: Once = Once::new();
@@ -1548,13 +1593,20 @@ fn retrieve_window_placement(
     Ok(placement)
 }
 
-fn dwm_set_window_composition_attribute(hwnd: HWND, backdrop_type: u32) {
-    let mut version = unsafe { std::mem::zeroed() };
-    let status = unsafe { windows::Wdk::System::SystemServices::RtlGetVersion(&mut version) };
+/// DWMWA_SYSTEMBACKDROP_TYPE exists from Windows 11 22H2 (build 22621).
+pub(crate) fn system_backdrops_supported() -> bool {
+    static SUPPORTED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *SUPPORTED.get_or_init(|| {
+        let mut version = unsafe { std::mem::zeroed() };
+        let status = unsafe { windows::Wdk::System::SystemServices::RtlGetVersion(&mut version) };
+        status.is_ok() && version.dwBuildNumber >= 22621
+    })
+}
 
+fn dwm_set_window_composition_attribute(hwnd: HWND, backdrop_type: u32) {
     // DWMWA_SYSTEMBACKDROP_TYPE is available only on version 22621 or later
     // using SetWindowCompositionAttributeType as a fallback
-    if !status.is_ok() || version.dwBuildNumber < 22621 {
+    if !system_backdrops_supported() {
         return;
     }
 
@@ -1570,6 +1622,36 @@ fn dwm_set_window_composition_attribute(hwnd: HWND, backdrop_type: u32) {
             return;
         }
     }
+}
+
+// comctl32 v6 only. A static import breaks LoadLibrary inside node/bun.
+fn task_dialog_indirect(config: *const TASKDIALOGCONFIG, button: &mut i32) -> anyhow::Result<()> {
+    type TaskDialogIndirectFn = unsafe extern "system" fn(
+        *const TASKDIALOGCONFIG,
+        *mut i32,
+        *mut i32,
+        *mut BOOL,
+    ) -> HRESULT;
+
+    static FUNC: OnceLock<Option<TaskDialogIndirectFn>> = OnceLock::new();
+    let func = FUNC
+        .get_or_init(|| {
+            let module_name = PCSTR::from_raw(c"comctl32.dll".as_ptr() as *const u8);
+            // Keep the refcount. Do not use GetModuleHandle; that handle can vanish.
+            let module = unsafe { LoadLibraryA(module_name) }.ok()?;
+            let proc_name = PCSTR::from_raw(c"TaskDialogIndirect".as_ptr() as *const u8);
+            let proc = unsafe { GetProcAddress(module, proc_name) }?;
+            Some(unsafe { std::mem::transmute(proc) })
+        })
+        .ok_or_else(|| {
+            anyhow::anyhow!(
+                "TaskDialogIndirect is unavailable (comctl32 v6 is not active in this process)"
+            )
+        })?;
+
+    unsafe { func(config, button, std::ptr::null_mut(), std::ptr::null_mut()) }
+        .ok()
+        .context("unable to create task dialog")
 }
 
 fn set_window_composition_attribute(hwnd: HWND, color: Option<Color>, state: u32) {

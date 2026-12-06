@@ -54,6 +54,10 @@ pub(crate) struct DirectXRenderer {
     /// In that case we want to discard the first frame that we draw as we got reset in the middle of a frame
     /// meaning we lost all the allocated gpu textures and scene resources.
     skip_draws: bool,
+    /// Koko: the scene's rounded clip chains (buffer, view, capacity in nodes).
+    rounded_clips: Option<(ID3D11Buffer, Option<ID3D11ShaderResourceView>, usize)>,
+    /// Koko: the scene backdrop filter (`directx_backdrop.rs`), created with the first filter.
+    backdrop: Option<DirectXBackdrop>,
 }
 
 /// Direct3D objects
@@ -194,6 +198,8 @@ impl DirectXRenderer {
             width: 1,
             height: 1,
             skip_draws: false,
+            rounded_clips: None,
+            backdrop: None,
         })
     }
 
@@ -323,6 +329,8 @@ impl DirectXRenderer {
         self.globals = globals;
         self.pipelines = pipelines;
         self.direct_composition = direct_composition;
+        self.rounded_clips = None;
+        self.backdrop = None;
         self.skip_draws = true;
         Ok(())
     }
@@ -356,6 +364,10 @@ impl DirectXRenderer {
             _ => [0.0f32; 4],
         })?;
         self.upload_scene_buffers(scene)?;
+        self.upload_rounded_clips(&scene.rounded_clips)?;
+        if let Some(backdrop) = &mut self.backdrop {
+            backdrop.begin_frame();
+        }
 
         let annotation = self
             .devices
@@ -367,6 +379,8 @@ impl DirectXRenderer {
                 .as_ref()
                 .map(|annotation| Annotation::new(annotation, HSTRING::from(batch.label())));
             match batch {
+                // Koko: filter the back buffer region behind it; KOKO_BACKDROP_FILTER=0 leaves the translucent fill above it alone.
+                PrimitiveBatch::Backdrop(index) => self.draw_backdrop(&scene.backdrops[index]),
                 PrimitiveBatch::Shadows(range) => self.draw_shadows(range.start, range.len()),
                 PrimitiveBatch::Quads(range) => self.draw_quads(range.start, range.len()),
                 PrimitiveBatch::Paths(range) => {
@@ -526,6 +540,31 @@ impl DirectXRenderer {
         Ok(())
     }
 
+    /// Koko: upload the rounded clip chains and bind them at t2 for every pass.
+    fn upload_rounded_clips(&mut self, clips: &[gpui::RoundedClip]) -> Result<()> {
+        let zero = [gpui::RoundedClip::default()];
+        let square: Vec<gpui::RoundedClip>;
+        let clips = if clips.is_empty() {
+            &zero[..]
+        } else if rounded_clips_disabled() {
+            square = clips.iter().map(|clip| if clip.kind == 0 { gpui::RoundedClip { radii: [0.0; 4], ..*clip } } else { *clip }).collect();
+            &square[..]
+        } else {
+            clips
+        };
+        let devices = self.devices.as_ref().context("devices missing")?;
+        if self.rounded_clips.as_ref().is_none_or(|(_, _, capacity)| *capacity < clips.len()) {
+            let capacity = clips.len().next_power_of_two().max(64);
+            let buffer = create_buffer(&devices.device, std::mem::size_of::<gpui::RoundedClip>(), capacity)?;
+            let view = create_buffer_view(&devices.device, &buffer)?;
+            self.rounded_clips = Some((buffer, view, capacity));
+        }
+        let (buffer, view, _) = self.rounded_clips.as_ref().unwrap();
+        update_buffer(&devices.device_context, buffer, clips)?;
+        unsafe { devices.device_context.PSSetShaderResources(2, Some(slice::from_ref(view))) };
+        Ok(())
+    }
+
     fn upload_scene_buffers(&mut self, scene: &Scene) -> Result<()> {
         let devices = self.devices.as_ref().context("devices missing")?;
 
@@ -641,6 +680,8 @@ impl DirectXRenderer {
                 st_position: v.st_position,
                 color: path.color,
                 bounds: path.clipped_bounds(),
+                rounded_clip: path.content_mask.rounded_clip,
+                pad: 0,
             }));
         }
 
@@ -1008,7 +1049,11 @@ impl DirectXRenderPipelines {
 impl DirectComposition {
     pub fn new(dxgi_device: &IDXGIDevice, hwnd: HWND) -> Result<Self> {
         let comp_device = get_comp_device(dxgi_device)?;
-        let comp_target = unsafe { comp_device.CreateTargetForHwnd(hwnd, true) }?;
+        // Not topmost: a window has one topmost and one non-topmost composition target, and Koko's embedded web
+        // view (WebView2 under a Windows.UI.Composition `DesktopWindowTarget`, apps/gpuix/WEBVIEW-PLATFORMS.md)
+        // takes the topmost one to draw pages above this swap chain. GPUI has no child windows, so nothing else
+        // changes. Topmost here makes that target fail with DCOMPOSITION_ERROR_WINDOW_ALREADY_COMPOSED.
+        let comp_target = unsafe { comp_device.CreateTargetForHwnd(hwnd, false) }?;
         let comp_visual = unsafe { comp_device.CreateVisual() }?;
 
         Ok(Self {
@@ -1267,6 +1312,8 @@ struct PathRasterizationSprite {
     st_position: Point<f32>,
     color: Background,
     bounds: Bounds<ScaledPixels>,
+    rounded_clip: u32,
+    pad: u32,
 }
 
 #[derive(Clone, Copy)]
@@ -1711,6 +1758,8 @@ pub(crate) mod shader_resources {
         SubpixelSprite,
         PolychromeSprite,
         EmojiRasterization,
+        BackdropHorizontal,
+        BackdropVertical,
     }
 
     #[derive(Copy, Clone, Debug, Eq, PartialEq)]
@@ -1788,6 +1837,14 @@ pub(crate) mod shader_resources {
                     ShaderTarget::Vertex => EMOJI_RASTERIZATION_VERTEX_BYTES,
                     ShaderTarget::Fragment => EMOJI_RASTERIZATION_FRAGMENT_BYTES,
                 },
+                ShaderModule::BackdropHorizontal => match target {
+                    ShaderTarget::Vertex => BACKDROP_HORIZONTAL_VERTEX_BYTES,
+                    ShaderTarget::Fragment => BACKDROP_HORIZONTAL_FRAGMENT_BYTES,
+                },
+                ShaderModule::BackdropVertical => match target {
+                    ShaderTarget::Vertex => BACKDROP_VERTICAL_VERTEX_BYTES,
+                    ShaderTarget::Fragment => BACKDROP_VERTICAL_FRAGMENT_BYTES,
+                },
             };
             Self { inner: bytes }
         }
@@ -1800,10 +1857,10 @@ pub(crate) mod shader_resources {
                 Direct3D::ID3DInclude, Hlsl::D3D_COMPILE_STANDARD_FILE_INCLUDE,
             };
 
-            let shader_name = if matches!(entry, ShaderModule::EmojiRasterization) {
-                "color_text_raster.hlsl"
-            } else {
-                "shaders.hlsl"
+            let shader_name = match entry {
+                ShaderModule::EmojiRasterization => "color_text_raster.hlsl",
+                ShaderModule::BackdropHorizontal | ShaderModule::BackdropVertical => "backdrop.hlsl",
+                _ => "shaders.hlsl",
             };
 
             let entry = format!(
@@ -1875,6 +1932,8 @@ pub(crate) mod shader_resources {
                 ShaderModule::SubpixelSprite => "subpixel_sprite",
                 ShaderModule::PolychromeSprite => "polychrome_sprite",
                 ShaderModule::EmojiRasterization => "emoji_rasterization",
+                ShaderModule::BackdropHorizontal => "backdrop_horizontal",
+                ShaderModule::BackdropVertical => "backdrop_vertical",
             }
         }
     }
@@ -2062,3 +2121,11 @@ mod dxgi {
         ))
     }
 }
+
+/// Koko: `KOKO_ROUNDED_CLIP=0` squares every rounded clip (the before/after check).
+fn rounded_clips_disabled() -> bool {
+    static DISABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *DISABLED.get_or_init(|| std::env::var("KOKO_ROUNDED_CLIP").is_ok_and(|value| value == "0"))
+}
+
+include!("directx_backdrop.rs");

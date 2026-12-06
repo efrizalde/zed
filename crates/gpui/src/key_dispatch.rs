@@ -127,7 +127,7 @@ pub(crate) struct DispatchResult {
     pub(crate) context_stack: Vec<KeyContext>,
 }
 
-type KeyListener = Rc<dyn Fn(&dyn Any, DispatchPhase, &mut Window, &mut App)>;
+pub(crate) type KeyListener = Rc<dyn Fn(&dyn Any, DispatchPhase, &mut Window, &mut App)>;
 type ModifiersChangedListener = Rc<dyn Fn(&ModifiersChangedEvent, &mut Window, &mut App)>;
 
 #[derive(Clone)]
@@ -157,6 +157,16 @@ impl DispatchTree {
         self.nodes.clear();
         self.focusable_node_ids.clear();
         self.view_node_ids.clear();
+    }
+
+    pub(crate) fn memory_bytes(&self) -> usize {
+        self.nodes.capacity() * std::mem::size_of::<DispatchNode>()
+    }
+
+    pub(crate) fn trim_memory(&mut self, used_hint: usize) {
+        if let Some(target) = crate::code_frame::target(self.nodes.capacity(), used_hint.max(self.nodes.len())) {
+            if crate::code_frame::enabled() { self.nodes.shrink_to(target); }
+        }
     }
 
     pub fn len(&self) -> usize {

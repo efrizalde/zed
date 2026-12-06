@@ -15,7 +15,10 @@ mod threaded_dispatcher;
 #[cfg(any(test, feature = "test-support"))]
 mod test;
 
-#[cfg(all(target_os = "macos", any(test, feature = "test-support")))]
+#[cfg(all(
+    any(target_os = "macos", target_os = "windows"),
+    any(test, feature = "test-support")
+))]
 mod visual_test;
 
 #[cfg(all(
@@ -87,8 +90,92 @@ pub use test::{TestDispatcher, TestScreenCaptureSource, TestScreenCaptureStream}
 #[cfg(any(test, feature = "test-support"))]
 pub use threaded_dispatcher::ThreadedDispatcher;
 
-#[cfg(all(target_os = "macos", any(test, feature = "test-support")))]
+#[cfg(all(
+    any(target_os = "macos", target_os = "windows"),
+    any(test, feature = "test-support")
+))]
 pub use visual_test::VisualTestPlatform;
+
+/// Koko: the frame wake hook off macOS, where the platform's own frame source
+/// (Wayland frame callbacks, the X11 refresh loop, the Windows DWM vsync thread)
+/// drives frames on the UI thread. macOS has the display link's hook instead.
+#[cfg(not(target_os = "macos"))]
+static FRAME_WAKE_HOOK: std::sync::Mutex<Option<std::sync::Arc<dyn Fn() + Send + Sync>>> =
+    std::sync::Mutex::new(None);
+
+#[cfg(not(target_os = "macos"))]
+static SERVED_FRAMES: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// Koko: call `hook` on the UI thread after each frame request that drew the
+/// window or ran next-frame callbacks. Idle requests (nothing dirty, nothing
+/// scheduled) do not call it, so the hook is silent while nothing changes.
+#[cfg(not(target_os = "macos"))]
+pub fn set_frame_wake_hook(hook: Option<std::sync::Arc<dyn Fn() + Send + Sync>>) {
+    let previous = {
+        let mut current = FRAME_WAKE_HOOK
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        std::mem::replace(&mut *current, hook)
+    };
+    drop(previous);
+}
+
+/// Koko: frame requests that drew or ran next-frame callbacks, since launch.
+#[cfg(not(target_os = "macos"))]
+pub fn served_frame_count() -> u64 {
+    SERVED_FRAMES.load(std::sync::atomic::Ordering::Relaxed)
+}
+
+/// Koko: one window's served frames off macOS, split by what the frame did.
+/// Shared with the embedder (`Window::frame_counters`) so it can read them from
+/// another thread without a round trip to the UI thread.
+#[cfg(not(target_os = "macos"))]
+#[derive(Debug, Default)]
+pub struct FrameCounters {
+    /// Frames that drew the window.
+    pub drawn: std::sync::atomic::AtomicU64,
+    /// Frames that only ran next-frame callbacks (nothing was dirty).
+    pub callbacks_only: std::sync::atomic::AtomicU64,
+}
+
+/// Koko: whether the Wayland compositor has advertised a `wl_seat` (`None`
+/// before a Wayland client connected, or on X11 and Windows).
+#[cfg(not(target_os = "macos"))]
+pub fn wayland_seat() -> Option<bool> {
+    match WAYLAND_SEAT.load(std::sync::atomic::Ordering::Relaxed) {
+        1 => Some(false),
+        2 => Some(true),
+        _ => None,
+    }
+}
+
+#[cfg(not(target_os = "macos"))]
+static WAYLAND_SEAT: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(0);
+
+/// Koko: recorded by the Wayland client when it connects and when a seat
+/// appears; `None` again when the platform fell back to X11.
+#[cfg(not(target_os = "macos"))]
+#[doc(hidden)]
+pub fn set_wayland_seat(present: Option<bool>) {
+    let value = match present {
+        None => 0,
+        Some(false) => 1,
+        Some(true) => 2,
+    };
+    WAYLAND_SEAT.store(value, std::sync::atomic::Ordering::Relaxed);
+}
+
+#[cfg(not(target_os = "macos"))]
+pub(crate) fn frame_served() {
+    SERVED_FRAMES.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    let hook = FRAME_WAKE_HOOK
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .clone();
+    if let Some(hook) = hook {
+        hook();
+    }
+}
 
 // TODO(jk): return an enum instead of a string
 /// Return which compositor we're guessing we'll use.
@@ -172,10 +259,10 @@ pub trait Platform: 'static {
     /// of the OS-wide setting. Pass `None` to clear the override and follow the system
     /// again. The override is reflected by [`Platform::window_appearance`].
     ///
-    /// Currently only implemented on macOS, where it sets `NSApplication.appearance` so
+    /// Implemented on macOS, where it sets `NSApplication.appearance` so
     /// the native window chrome (the window border and titlebar) of every window matches
-    /// a dark app theme even when the system is in light mode (or vice versa). A no-op on
-    /// other platforms.
+    /// a dark app theme even when the system is in light mode (or vice versa), and (Koko)
+    /// on Windows, where it sets DWM dark mode. A no-op on other platforms.
     fn set_window_appearance(&self, _appearance: Option<WindowAppearance>) {}
 
     /// Returns the window button layout configuration when supported.
@@ -386,6 +473,10 @@ pub struct SystemNotification {
     /// Buttons offered on the notification. Platforms that cannot display
     /// action buttons show the notification without them.
     pub actions: Vec<SystemNotificationAction>,
+    /// Post without a sound where the platform can (a replacement of a
+    /// notification the user just heard, say). Platforms without the option
+    /// ignore it.
+    pub silent: bool,
 }
 
 /// A button offered on a [`SystemNotification`].
@@ -823,10 +914,19 @@ pub trait PlatformWindow: HasWindowHandle + HasDisplayHandle {
     fn appearance(&self) -> WindowAppearance;
     fn display(&self) -> Option<Rc<dyn PlatformDisplay>>;
     fn mouse_position(&self) -> Point<Pixels>;
+    /// Koko: the point a window-control hit test is about, in window coordinates. Windows sends it
+    /// with `WM_NCHITTEST`; a touch or pen tap, or another sender, is not where the cursor is.
+    fn hit_test_position(&self) -> Point<Pixels> {
+        self.mouse_position()
+    }
     fn modifiers(&self) -> Modifiers;
     fn capslock(&self) -> Capslock;
     fn set_input_handler(&mut self, input_handler: PlatformInputHandler);
     fn take_input_handler(&mut self) -> Option<PlatformInputHandler>;
+    /// Records that the current pointer gesture targeted editable text.
+    /// Mobile web platforms use this synchronous signal to open the software
+    /// keyboard while the browser's user gesture is still active.
+    fn request_text_input(&self) {}
     fn prompt(
         &self,
         level: PromptLevel,
@@ -855,6 +955,10 @@ pub trait PlatformWindow: HasWindowHandle + HasDisplayHandle {
     fn on_hover_status_change(&self, callback: Box<dyn FnMut(bool)>);
     fn on_resize(&self, callback: Box<dyn FnMut(Size<Pixels>, f32)>);
     fn on_moved(&self, callback: Box<dyn FnMut()>);
+    /// Koko: release GPU memory the next frame can rebuild; bytes released.
+    fn release_idle_gpu_memory(&self, _recreate_queue: bool) -> u64 {
+        0
+    }
     fn on_should_close(&self, callback: Box<dyn FnMut() -> bool>);
     fn on_hit_test_window_control(&self, callback: Box<dyn FnMut() -> Option<WindowControlArea>>);
     fn on_close(&self, callback: Box<dyn FnOnce()>);
@@ -927,7 +1031,37 @@ pub trait PlatformWindow: HasWindowHandle + HasDisplayHandle {
         WindowControls::default()
     }
     fn set_client_inset(&self, _inset: Pixels) {}
+
+    /// Koko: changes the window's minimum content size, in OS points; `None` removes it.
+    /// It does not resize the window (see `Window::set_window_min_size`).
+    fn set_min_size(&self, _size: Option<Size<Pixels>>) {}
     fn gpu_specs(&self) -> Option<GpuSpecs>;
+    /// Koko: whether this window's renderer draws the scene backdrop filter (`Scene::backdrops`). Where it does not,
+    /// a filter draws nothing and only the fill painted above it shows.
+    fn backdrop_filter_supported(&self) -> bool {
+        false
+    }
+
+    /// Returns the GPU context for this window's renderer.
+    /// The returned `Box` contains `(Arc<wgpu::Device>, Arc<wgpu::Queue>)`.
+    ///
+    /// Ported from gpui-ce
+    /// ([#39](https://github.com/gpui-ce/gpui-ce/commit/6d043b22e477)).
+    #[cfg(any(target_os = "linux", target_os = "freebsd"))]
+    fn gpu_context(&self) -> Option<Box<dyn std::any::Any>> {
+        None
+    }
+
+    /// Whether this window's GPU device has been lost (the platform renderer
+    /// recovers it on a subsequent draw). `None` when the backend cannot
+    /// know. Safe to call mid-recovery, unlike `gpu_context`.
+    ///
+    /// Ported from gpui-ce
+    /// ([#78](https://github.com/gpui-ce/gpui-ce/pull/78)).
+    #[cfg(any(target_os = "linux", target_os = "freebsd"))]
+    fn gpu_device_lost(&self) -> Option<bool> {
+        None
+    }
 
     fn update_ime_position(&self, _bounds: Bounds<Pixels>);
 
@@ -1095,6 +1229,10 @@ pub trait PlatformTextSystem: Send + Sync {
     ) -> Result<(Size<DevicePixels>, Vec<u8>)>;
     /// Layout a line of text with the given font runs.
     fn layout_line(&self, text: &str, font_size: Pixels, runs: &[FontRun]) -> LineLayout;
+    /// Koko: the size scale of a font loaded with the `kszl` feature (1 otherwise).
+    fn font_scale(&self, _font_id: FontId) -> f32 {
+        1.0
+    }
     /// Returns the recommended text rendering mode for the given font and size.
     fn recommended_rendering_mode(&self, _font_id: FontId, _font_size: Pixels)
     -> TextRenderingMode;
@@ -1329,6 +1467,18 @@ pub trait PlatformAtlas {
         key: &AtlasKey,
         build: &mut dyn FnMut() -> Result<Option<(Size<DevicePixels>, Cow<'a, [u8]>)>>,
     ) -> Result<Option<AtlasTile>>;
+
+    /// Replace a tile's pixels while retaining its atlas allocation when the size is unchanged.
+    fn update(
+        &self,
+        key: &AtlasKey,
+        size: Size<DevicePixels>,
+        bytes: &[u8],
+    ) -> Result<Option<AtlasTile>> {
+        self.remove(key);
+        self.get_or_insert_with(key, &mut || Ok(Some((size, Cow::Borrowed(bytes)))))
+    }
+
     fn remove(&self, key: &AtlasKey);
 
     #[cfg(any(test, feature = "test-support"))]
@@ -1528,8 +1678,13 @@ impl PlatformInputHandler {
     }
 
     pub fn bounds_for_range(&mut self, range_utf16: Range<usize>) -> Option<Bounds<Pixels>> {
+        // Koko: the platform places the IME candidate window in OS points.
         self.cx
-            .update(|window, cx| self.handler.bounds_for_range(range_utf16, window, cx))
+            .update(|window, cx| {
+                self.handler
+                    .bounds_for_range(range_utf16, window, cx)
+                    .map(|bounds| window.content_to_platform_bounds(bounds))
+            })
             .ok()
             .flatten()
     }
@@ -1597,7 +1752,10 @@ impl PlatformInputHandler {
     #[allow(unused)]
     pub fn character_index_for_point(&mut self, point: Point<Pixels>) -> Option<usize> {
         self.cx
-            .update(|window, cx| self.handler.character_index_for_point(point, window, cx))
+            .update(|window, cx| {
+                let point = window.platform_to_content_point(point);
+                self.handler.character_index_for_point(point, window, cx)
+            })
             .ok()
             .flatten()
     }
@@ -2267,11 +2425,11 @@ pub enum CursorStyle {
     ResizeUpDown,
 
     /// A resize cursor directing up-left and down-right
-    /// corresponds to the CSS cursor value `nesw-resize`
+    /// corresponds to the CSS cursor value `nwse-resize`
     ResizeUpLeftDownRight,
 
     /// A resize cursor directing up-right and down-left
-    /// corresponds to the CSS cursor value `nwse-resize`
+    /// corresponds to the CSS cursor value `nesw-resize`
     ResizeUpRightDownLeft,
 
     /// A cursor indicating that the item/column can be resized horizontally.
@@ -2590,7 +2748,7 @@ pub(crate) fn decode_static_image_from_decoder(
         pixel.swap(0, 2);
     }
 
-    Ok(SmallVec::from_elem(Frame::new(data), 1))
+    Ok(if crate::assets::image_frame_move_enabled() { SmallVec::from_buf([Frame::new(data)]) } else { SmallVec::from_elem(Frame::new(data), 1) })
 }
 
 impl Hash for Image {

@@ -15,6 +15,28 @@ pub struct WebEventListeners {
     _handles: Vec<EventListenerHandle>,
 }
 
+/// Finger gesture while `pointerType == "touch"`.
+///
+/// GPUI's portable touch arena is not wired yet (`TouchEvent` dispatch is
+/// pending). gpui_web maps every pointer to mouse, so an iOS pan becomes
+/// text selection. This machine turns pans into `ScrollWheelEvent`s and
+/// holds mouse-down until a long press, matching iOS: tap focuses, drag
+/// scrolls, long-press then drag selects.
+///
+/// TODO: GPUI's portable touch arena does not include momentum yet. Use its
+/// momentum support when available instead of adding a second implementation.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) enum TouchDrag {
+    #[default]
+    None,
+    Pending,
+    Pan,
+    Select,
+}
+
+const TOUCH_SLOP_PX: f32 = 8.0;
+const LONG_PRESS_MS: i32 = 500;
+
 /// A DOM event listener that is removed from its target when dropped.
 ///
 /// Dropping the `Closure` alone would leave the listener attached to the DOM
@@ -123,6 +145,8 @@ impl WebWindowInner {
         let mut handles = vec![
             self.register_pointer_down(),
             self.register_pointer_up(),
+            self.register_pointer_cancel("pointercancel"),
+            self.register_pointer_cancel("lostpointercapture"),
             self.register_pointer_move(),
             self.register_pointer_leave(),
             self.register_wheel(),
@@ -193,35 +217,29 @@ impl WebWindowInner {
             let event: web_sys::PointerEvent = event.unchecked_into();
             event.prevent_default();
 
-            this.ime_mirror.focus();
-
-            // Capture the pointer so drags that leave the canvas keep
-            // delivering pointermove/pointerup here; otherwise a release
-            // outside the canvas is never seen and `pressed_button` stays
-            // stuck. The capture is released implicitly on pointerup.
-            this.canvas.set_pointer_capture(event.pointer_id()).ok();
-
             let button = dom_mouse_button_to_gpui(event.button());
             let position = pointer_position_in_element(&event);
             let modifiers = modifiers_from_mouse_event(&event, this.is_mac);
-            let time = js_sys::Date::now();
 
-            this.pressed_button.set(Some(button));
-            let click_count = this.click_state.borrow_mut().register_click(position, time);
-
-            {
-                let mut current_state = this.state.borrow_mut();
-                current_state.mouse_position = position;
-                current_state.modifiers = modifiers;
+            if event.pointer_type() == "touch" {
+                if this.active_touch_id.get().is_some() {
+                    return;
+                }
+                this.active_touch_id.set(Some(event.pointer_id()));
+                this.canvas.set_pointer_capture(event.pointer_id()).ok();
+                this.begin_touch(position, button, modifiers);
+                return;
             }
 
-            this.dispatch_input(PlatformInput::MouseDown(MouseDownEvent {
-                button,
-                position,
-                modifiers,
-                click_count,
-                first_mouse: false,
-            }));
+            // Capture the pointer so drags that leave the canvas keep
+            // delivering pointermove/pointerup here. Pointerup releases it.
+            this.canvas.set_pointer_capture(event.pointer_id()).ok();
+            this.ime_mirror.focus();
+            let click_count = this
+                .click_state
+                .borrow_mut()
+                .register_click(position, js_sys::Date::now());
+            this.dispatch_mouse_down(position, button, modifiers, click_count);
         })
     }
 
@@ -234,6 +252,11 @@ impl WebWindowInner {
             let button = dom_mouse_button_to_gpui(event.button());
             let position = pointer_position_in_element(&event);
             let modifiers = modifiers_from_mouse_event(&event, this.is_mac);
+
+            if event.pointer_type() == "touch" {
+                this.end_touch(event.pointer_id(), position, button, modifiers);
+                return;
+            }
 
             this.pressed_button.set(None);
             let click_count = this.click_state.borrow().current_count;
@@ -250,10 +273,6 @@ impl WebWindowInner {
                 modifiers,
                 click_count,
             }));
-
-            if event.pointer_type() == "touch" {
-                this.sync_virtual_keyboard();
-            }
             this.schedule_ime_mirror_sync();
         })
     }
@@ -263,32 +282,261 @@ impl WebWindowInner {
         ImeMirror::schedule_sync(self);
     }
 
-    /// Aligns the software keyboard with GPUI's focus after a touch tap.
-    ///
-    /// Mobile browsers show the keyboard only when an editable element is
-    /// focused from within a user gesture, so this runs while the tap's
-    /// `pointerup` is still on the stack (by which point GPUI has usually
-    /// painted a frame since the `MouseDown`, so the input handler reflects
-    /// the tap's focus change). `readOnly` suppresses the keyboard while
-    /// keeping hardware key events flowing to the hidden input; the
-    /// blur/focus cycle is what makes the browser re-evaluate keyboard
-    /// visibility, since `focus()` on an already-focused element is a no-op.
-    ///
-    /// We don't use `navigator.virtualKeyboard` here because it's
-    /// Chromium-only.
-    fn sync_virtual_keyboard(&self) {
-        let editable = self.state.borrow().input_handler.is_some();
-        let was_editable = !self.ime_mirror.read_only();
-        self.ime_mirror.set_read_only(!editable);
-        // Cycle only on an actual editability transition. Cycling on every
-        // tap would restart the IME connection right as the keyboard reads
-        // the tapped caret's context, racing its word segmentation.
-        if editable != was_editable {
-            self.suppress_focus_status_events.set(true);
-            self.ime_mirror.blur();
+    /// Shows the software keyboard only when the tapped element synchronously
+    /// requested text input. Reading `input_handler` here is too late for the
+    /// browser gesture but too early for GPUI's next paint.
+    fn finish_text_input_request(&self) {
+        let active = self.text_input_requested.replace(false);
+        self.ime_mirror.set_read_only(!active);
+        self.suppress_focus_status_events.set(true);
+        if active {
             self.ime_mirror.focus();
-            self.suppress_focus_status_events.set(false);
+        } else {
+            self.ime_mirror.blur();
         }
+        self.suppress_focus_status_events.set(false);
+    }
+
+    fn dispatch_mouse_down(
+        &self,
+        position: Point<Pixels>,
+        button: MouseButton,
+        modifiers: Modifiers,
+        click_count: usize,
+    ) {
+        self.pressed_button.set(Some(button));
+        {
+            let mut current_state = self.state.borrow_mut();
+            current_state.mouse_position = position;
+            current_state.modifiers = modifiers;
+        }
+        self.dispatch_input(PlatformInput::MouseDown(MouseDownEvent {
+            button,
+            position,
+            modifiers,
+            click_count,
+            first_mouse: false,
+        }));
+    }
+
+    fn begin_touch(
+        self: &Rc<Self>,
+        position: Point<Pixels>,
+        button: MouseButton,
+        modifiers: Modifiers,
+    ) {
+        self.cancel_long_press();
+        self.text_input_requested.set(false);
+        self.touch_drag.set(TouchDrag::Pending);
+        self.touch_start.set(position);
+        self.touch_last.set(position);
+        self.pressed_button.set(Some(button));
+        {
+            let mut current_state = self.state.borrow_mut();
+            current_state.mouse_position = position;
+            current_state.modifiers = modifiers;
+        }
+        self.schedule_long_press();
+    }
+
+    fn move_touch(&self, pointer_id: i32, position: Point<Pixels>, modifiers: Modifiers) {
+        if self.active_touch_id.get() != Some(pointer_id) {
+            return;
+        }
+        {
+            let mut current_state = self.state.borrow_mut();
+            current_state.mouse_position = position;
+            current_state.modifiers = modifiers;
+        }
+        match self.touch_drag.get() {
+            TouchDrag::Pending => {
+                let start = self.touch_start.get();
+                let dx = f32::from(position.x) - f32::from(start.x);
+                let dy = f32::from(position.y) - f32::from(start.y);
+                if dx * dx + dy * dy <= TOUCH_SLOP_PX * TOUCH_SLOP_PX {
+                    return;
+                }
+                self.cancel_long_press();
+                self.touch_drag.set(TouchDrag::Pan);
+                self.emit_touch_scroll(start, position, modifiers, TouchPhase::Started);
+                self.touch_last.set(position);
+            }
+            TouchDrag::Pan => {
+                let last = self.touch_last.get();
+                self.emit_touch_scroll(last, position, modifiers, TouchPhase::Moved);
+                self.touch_last.set(position);
+            }
+            TouchDrag::Select => {
+                self.dispatch_input(PlatformInput::MouseMove(MouseMoveEvent {
+                    position,
+                    pressed_button: self.pressed_button.get(),
+                    modifiers,
+                }));
+            }
+            TouchDrag::None => {}
+        }
+    }
+
+    fn end_touch(
+        self: &Rc<Self>,
+        pointer_id: i32,
+        position: Point<Pixels>,
+        button: MouseButton,
+        modifiers: Modifiers,
+    ) {
+        if self.active_touch_id.get() != Some(pointer_id) {
+            return;
+        }
+        self.cancel_long_press();
+        self.pressed_button.set(None);
+        {
+            let mut current_state = self.state.borrow_mut();
+            current_state.mouse_position = position;
+            current_state.modifiers = modifiers;
+        }
+        match self.touch_drag.get() {
+            TouchDrag::Pending => {
+                let start = self.touch_start.get();
+                self.text_input_requested.set(false);
+                self.dispatch_mouse_down(start, button, modifiers, 1);
+                self.pressed_button.set(None);
+                self.dispatch_input(PlatformInput::MouseUp(MouseUpEvent {
+                    button,
+                    position,
+                    modifiers,
+                    click_count: 1,
+                }));
+                self.finish_text_input_request();
+            }
+            TouchDrag::Pan => {
+                let last = self.touch_last.get();
+                self.emit_touch_scroll(last, position, modifiers, TouchPhase::Ended);
+            }
+            TouchDrag::Select => {
+                self.dispatch_input(PlatformInput::MouseUp(MouseUpEvent {
+                    button,
+                    position,
+                    modifiers,
+                    click_count: 2,
+                }));
+                self.finish_text_input_request();
+            }
+            TouchDrag::None => {}
+        }
+        self.touch_drag.set(TouchDrag::None);
+        self.active_touch_id.set(None);
+        self.schedule_ime_mirror_sync();
+    }
+
+    /// Never emit a zero delta, not even to report `Ended` or `Cancelled`.
+    ///
+    /// `list()` derives its new offset from the scroll top captured at the
+    /// last paint plus `ScrollDelta::coalesce` of every delta in the frame.
+    /// `coalesce` keeps the newer delta when the signs differ, and `signum`
+    /// of zero is positive, so a trailing zero replaces the gesture's real
+    /// delta. The list then recomputes the pre-gesture offset and the whole
+    /// pan snaps back. A finger lifting in the same frame as its last move
+    /// is the common case, so the pan looked completely dead.
+    fn emit_touch_scroll(
+        &self,
+        from: Point<Pixels>,
+        to: Point<Pixels>,
+        modifiers: Modifiers,
+        phase: TouchPhase,
+    ) {
+        if from == to {
+            return;
+        }
+        self.dispatch_input(PlatformInput::ScrollWheel(ScrollWheelEvent {
+            position: to,
+            delta: ScrollDelta::Pixels(point(
+                px(f32::from(to.x) - f32::from(from.x)),
+                px(f32::from(to.y) - f32::from(from.y)),
+            )),
+            modifiers,
+            touch_phase: phase,
+        }));
+    }
+
+    fn schedule_long_press(self: &Rc<Self>) {
+        self.cancel_long_press();
+        let this = Rc::clone(self);
+        let closure = Closure::once(move || {
+            this.on_touch_long_press();
+        });
+        if let Ok(id) = self
+            .browser_window
+            .set_timeout_with_callback_and_timeout_and_arguments_0(
+                closure.as_ref().unchecked_ref(),
+                LONG_PRESS_MS,
+            )
+        {
+            self.long_press_timer.set(Some(id));
+            *self.long_press_callback.borrow_mut() = Some(closure);
+        }
+    }
+
+    fn cancel_long_press(&self) {
+        if let Some(id) = self.long_press_timer.take() {
+            self.browser_window.clear_timeout_with_handle(id);
+        }
+        self.long_press_callback.borrow_mut().take();
+    }
+
+    fn on_touch_long_press(&self) {
+        self.long_press_timer.set(None);
+        self.long_press_callback.borrow_mut().take();
+        if self.touch_drag.get() != TouchDrag::Pending {
+            return;
+        }
+        self.touch_drag.set(TouchDrag::Select);
+        let position = self.touch_start.get();
+        let modifiers = self.state.borrow().modifiers;
+        let button = self.pressed_button.get().unwrap_or(MouseButton::Left);
+        self.dispatch_mouse_down(position, button, modifiers, 2);
+    }
+
+    fn register_pointer_cancel(self: &Rc<Self>, event_name: &'static str) -> EventListenerHandle {
+        let this = Rc::clone(self);
+        self.listen(event_name, move |event: JsValue| {
+            let event: web_sys::PointerEvent = event.unchecked_into();
+            if event.pointer_type() != "touch" {
+                return;
+            }
+            let position = pointer_position_in_element(&event);
+            let modifiers = modifiers_from_mouse_event(&event, this.is_mac);
+            this.cancel_touch(event.pointer_id(), position, modifiers);
+        })
+    }
+
+    fn cancel_touch(&self, pointer_id: i32, position: Point<Pixels>, modifiers: Modifiers) {
+        if self.active_touch_id.get() != Some(pointer_id) {
+            return;
+        }
+        self.cancel_long_press();
+        self.pressed_button.set(None);
+        match self.touch_drag.get() {
+            TouchDrag::Pan => {
+                self.emit_touch_scroll(
+                    self.touch_last.get(),
+                    position,
+                    modifiers,
+                    TouchPhase::Cancelled,
+                );
+            }
+            TouchDrag::Select => {
+                self.dispatch_input(PlatformInput::MouseUp(MouseUpEvent {
+                    button: MouseButton::Left,
+                    position,
+                    modifiers,
+                    click_count: 2,
+                }));
+            }
+            TouchDrag::None | TouchDrag::Pending => {}
+        }
+        self.touch_drag.set(TouchDrag::None);
+        self.active_touch_id.set(None);
+        self.text_input_requested.set(false);
     }
 
     /// Dispatches a full key press for editing intents that arrive without a
@@ -317,6 +565,12 @@ impl WebWindowInner {
 
             let position = pointer_position_in_element(&event);
             let modifiers = modifiers_from_mouse_event(&event, this.is_mac);
+
+            if event.pointer_type() == "touch" {
+                this.move_touch(event.pointer_id(), position, modifiers);
+                return;
+            }
+
             let current_pressed = this.pressed_button.get();
 
             {

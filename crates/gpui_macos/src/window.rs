@@ -59,7 +59,7 @@ use parking_lot::Mutex;
 use raw_window_handle as rwh;
 use smallvec::SmallVec;
 use std::{
-    cell::Cell,
+    cell::{Cell, RefCell},
     ffi::{CStr, CString, c_void},
     mem,
     ops::Range,
@@ -71,10 +71,16 @@ use std::{
         Arc, Weak,
         atomic::{AtomicBool, Ordering},
     },
-    time::Duration,
+    time::{Duration, Instant},
 };
 
 const WINDOW_STATE_IVAR: &str = "windowState";
+/// `WindowParams::app_owns_titlebar_drag`, kept on the view so it is read without the window
+/// lock. When true, the whole content view is reported as app-owned titlebar content via
+/// `_opaqueRectForWindowMoveWhenInTitlebar`, so AppKit does not drag the window from the
+/// titlebar or delay titlebar clicks (a delay first observed on macOS 27). Such windows draw
+/// their own titlebar and move the window via `start_window_move`.
+const APP_OWNS_TITLEBAR_DRAG_IVAR: &str = "appOwnsTitlebarDrag";
 
 static mut WINDOW_CLASS: *const Class = ptr::null();
 static mut PANEL_CLASS: *const Class = ptr::null();
@@ -134,6 +140,7 @@ unsafe fn build_classes() {
         VIEW_CLASS = {
             let mut decl = ClassDecl::new("GPUIView", class!(NSView)).unwrap();
             decl.add_ivar::<*mut c_void>(WINDOW_STATE_IVAR);
+            decl.add_ivar::<BOOL>(APP_OWNS_TITLEBAR_DRAG_IVAR);
             decl.add_method(sel!(dealloc), dealloc_view as extern "C" fn(&Object, Sel));
 
             decl.add_method(
@@ -618,11 +625,6 @@ struct MacWindowState {
     external_files_dragged: bool,
     // Whether the next left-mouse click is also the focusing click.
     first_mouse: bool,
-    // When true, the whole content view is reported as app-owned titlebar content via
-    // `_opaqueRectForWindowMoveWhenInTitlebar`, so AppKit does not drag the window from
-    // the titlebar or delay titlebar clicks (a delay first observed on macOS 27). Such
-    // windows draw their own titlebar and move the window via `start_window_move`.
-    app_owns_titlebar_drag: bool,
     fullscreen_restore_bounds: Bounds<Pixels>,
     simple_fullscreen_state: Option<SimpleFullscreenState>,
     move_tab_to_new_window_callback: Option<Box<dyn FnMut()>>,
@@ -635,6 +637,7 @@ struct MacWindowState {
     accesskit_adapter: Option<accesskit_macos::SubclassingAdapter>,
     // The parent window if this window is a sheet (Dialog kind)
     sheet_parent: Option<id>,
+    frame_watch: FrameWatch,
 }
 
 impl MacWindowState {
@@ -758,6 +761,7 @@ impl MacWindowState {
 
     fn start_display_link(&mut self) {
         self.stop_display_link();
+        self.frame_watch.armed_at = Some(Instant::now());
         unsafe {
             if !self
                 .native_window
@@ -779,6 +783,7 @@ impl MacWindowState {
     }
 
     fn stop_display_link(&mut self) {
+        self.frame_watch.armed_at = Some(Instant::now());
         if let Some(frame_source) = self.frame_source.as_mut() {
             frame_source.stop();
         }
@@ -1053,7 +1058,6 @@ impl MacWindow {
                 do_command_handled: None,
                 external_files_dragged: false,
                 first_mouse: false,
-                app_owns_titlebar_drag,
                 fullscreen_restore_bounds: Bounds::default(),
                 simple_fullscreen_state: None,
                 move_tab_to_new_window_callback: None,
@@ -1065,7 +1069,9 @@ impl MacWindow {
                 closed: Arc::new(AtomicBool::new(false)),
                 accesskit_adapter: None,
                 sheet_parent: None,
+                frame_watch: FrameWatch::default(),
             })));
+            watch_window_frames(&window.0);
 
             (*native_window).set_ivar(
                 WINDOW_STATE_IVAR,
@@ -1076,6 +1082,7 @@ impl MacWindow {
                 WINDOW_STATE_IVAR,
                 Arc::into_raw(window.0.clone()) as *const c_void,
             );
+            (*native_view).set_ivar(APP_OWNS_TITLEBAR_DRAG_IVAR, app_owns_titlebar_drag.to_objc());
 
             if let Some(title) = titlebar
                 .as_ref()
@@ -1653,6 +1660,17 @@ impl PlatformWindow for MacWindow {
 
     fn set_app_id(&mut self, _app_id: &str) {}
 
+    fn set_min_size(&self, size: Option<Size<Pixels>>) {
+        let native_window = self.0.lock().native_window;
+        let size = size.unwrap_or_else(|| gpui::size(gpui::px(1.), gpui::px(1.)));
+        unsafe {
+            native_window.setContentMinSize_(NSSize {
+                width: size.width.to_f64(),
+                height: size.height.to_f64(),
+            });
+        }
+    }
+
     fn set_background_appearance(&self, background_appearance: WindowBackgroundAppearance) {
         let mut this = self.0.as_ref().lock();
         this.background_appearance = background_appearance;
@@ -1832,6 +1850,10 @@ impl PlatformWindow for MacWindow {
         self.0.as_ref().lock().moved_callback = Some(callback);
     }
 
+    fn release_idle_gpu_memory(&self, recreate_queue: bool) -> u64 {
+        self.0.as_ref().lock().renderer.release_idle_resources(recreate_queue)
+    }
+
     fn on_should_close(&self, callback: Box<dyn FnMut() -> bool>) {
         self.0.as_ref().lock().should_close_callback = Some(callback);
     }
@@ -1906,6 +1928,22 @@ impl PlatformWindow for MacWindow {
     fn draw(&self, scene: &gpui::Scene) {
         let mut this = self.0.lock();
         this.renderer.draw(scene);
+        // A drawable starvation began or ended (`drawable_gate.rs`): the host logs it.
+        let mut notify = this.renderer.take_starvation_changed();
+        if this.renderer.take_dropped_frame() {
+            let watch = &mut this.frame_watch;
+            watch.dropped_in_a_row = watch.dropped_in_a_row.saturating_add(1);
+            watch.dropped_frame_at.get_or_insert_with(Instant::now);
+            // Lets the host log it (`getFrameWatchdog`), once per run of drops.
+            notify |= watch.dropped_in_a_row == 1;
+        } else {
+            this.frame_watch.dropped_in_a_row = 0;
+            this.frame_watch.dropped_frame_at = None;
+        }
+        if notify {
+            drop(this);
+            crate::notify_window_state();
+        }
     }
 
     fn sprite_atlas(&self) -> Arc<dyn PlatformAtlas> {
@@ -1914,6 +1952,10 @@ impl PlatformWindow for MacWindow {
 
     fn gpu_specs(&self) -> Option<gpui::GpuSpecs> {
         None
+    }
+
+    fn backdrop_filter_supported(&self) -> bool {
+        true
     }
 
     fn update_ime_position(&self, _bounds: Bounds<Pixels>) {
@@ -2259,6 +2301,45 @@ unsafe fn drop_window_state(object: &Object) {
     }
 }
 
+// Koko (ADE-110): AppKit runs its display cycle (layout, display, cursor rects and
+// tracking areas, window-move regions) inside any Core Animation flush or commit, also
+// one made while this thread holds the window lock in a draw. 0.20.4 deadlocked on
+// itself there: a drawable kick flushed inside `MacWindow::draw` and `resetCursorRects`
+// waited on the lock. The callbacks such a cycle can run take the lock with `try_lock`
+// and, when it is held, do their work on a later turn of the main queue instead.
+
+/// The window lock for an AppKit callback, or `None` after scheduling `work` for the
+/// object (view or window, retained until then) on a later main-queue turn.
+fn lock_or_defer<'a>(
+    object: &Object,
+    window_state: &'a Arc<Mutex<MacWindowState>>,
+    callback: &'static str,
+    work: unsafe fn(&Object),
+) -> Option<parking_lot::MutexGuard<'a, MacWindowState>> {
+    if let Some(lock) = window_state.try_lock() {
+        return Some(lock);
+    }
+    struct Deferred {
+        object: id,
+        work: unsafe fn(&Object),
+    }
+    extern "C" fn run(context: *mut c_void) {
+        let deferred = unsafe { Box::from_raw(context as *mut Deferred) };
+        unsafe {
+            objc::rc::autoreleasepool(|| (deferred.work)(&*deferred.object));
+            let _: () = msg_send![deferred.object, release];
+        }
+    }
+    log::debug!("{callback} re-entered while the window is locked; deferred");
+    if std::env::var_os("KOKO_FRAME_STALL_TEST").is_some() {
+        eprintln!("[frame-window] {callback} re-entered while the window is locked; deferred");
+    }
+    let object: id = unsafe { msg_send![object as *const Object as id, retain] };
+    let context = Box::into_raw(Box::new(Deferred { object, work })) as *mut c_void;
+    unsafe { DispatchQueue::main().exec_async_f(context, run) };
+    None
+}
+
 extern "C" fn yes(_: &Object, _: Sel) -> BOOL {
     YES
 }
@@ -2277,6 +2358,9 @@ extern "C" fn dealloc_view(this: &Object, _: Sel) {
     }
 }
 
+/// A cursor-rect update was deferred and is still to be applied (test reports only).
+static CURSOR_RECTS_DEFERRED: AtomicBool = AtomicBool::new(false);
+
 extern "C" fn reset_cursor_rects(this: &Object, _: Sel) {
     // SAFETY: AppKit invokes cursor-rect updates on the main thread for GPUIView instances,
     // whose WINDOW_STATE_IVAR is initialized when the view is created. The cursor registered
@@ -2285,7 +2369,23 @@ extern "C" fn reset_cursor_rects(this: &Object, _: Sel) {
         let _: () = msg_send![super(this, class!(NSView)), resetCursorRects];
 
         let window_state = get_window_state(this);
-        let cursor_style = window_state.lock().cursor_style;
+        // Locked by a draw: no rect now, AppKit asks again on the next turn.
+        let Some(lock) = lock_or_defer(this, &window_state, "resetCursorRects", |view| {
+            let window: id = msg_send![view as *const Object as id, window];
+            if !window.is_null() {
+                CURSOR_RECTS_DEFERRED.store(true, Ordering::Relaxed);
+                let _: () = msg_send![window, invalidateCursorRectsForView: view as *const Object as id];
+            }
+        }) else {
+            return;
+        };
+        let cursor_style = lock.cursor_style;
+        drop(lock);
+        if CURSOR_RECTS_DEFERRED.swap(false, Ordering::Relaxed)
+            && std::env::var_os("KOKO_FRAME_STALL_TEST").is_some()
+        {
+            eprintln!("[frame-window] resetCursorRects applied after a deferral");
+        }
 
         let cursor: id = match cursor_style {
             CursorStyle::Arrow => msg_send![class!(NSCursor), arrowCursor],
@@ -2716,13 +2816,19 @@ extern "C" fn window_did_change_occlusion_state(this: &Object, _: Sel, _: id) {
             lock.start_display_link();
         } else {
             lock.stop_display_link();
+            lock.renderer.release_passive_region_target();
         }
     }
+    crate::notify_window_state();
 }
 
 extern "C" fn window_did_resize(this: &Object, _: Sel, _: id) {
     let window_state = unsafe { get_window_state(this) };
-    window_state.as_ref().lock().move_traffic_light();
+    if let Some(mut lock) = lock_or_defer(this, &window_state, "windowDidResize", |window| {
+        unsafe { get_window_state(window) }.lock().move_traffic_light()
+    }) {
+        lock.move_traffic_light();
+    }
 }
 
 extern "C" fn window_will_enter_fullscreen(this: &Object, _: Sel, _: id) {
@@ -2765,6 +2871,7 @@ pub(crate) fn is_macos_version_at_least(version: NSOperatingSystemVersion) -> bo
 }
 
 extern "C" fn window_did_move(this: &Object, _: Sel, _: id) {
+    crate::notify_window_state();
     let window_state = unsafe { get_window_state(this) };
     let mut lock = window_state.as_ref().lock();
     if let Some(mut callback) = lock.moved_callback.take() {
@@ -2801,6 +2908,7 @@ fn update_window_scale_factor(window_state: &Arc<Mutex<MacWindowState>>) {
 }
 
 extern "C" fn window_did_change_screen(this: &Object, _: Sel, _: id) {
+    crate::notify_window_state();
     let window_state = unsafe { get_window_state(this) };
     let mut lock = window_state.as_ref().lock();
     lock.start_display_link();
@@ -2809,6 +2917,7 @@ extern "C" fn window_did_change_screen(this: &Object, _: Sel, _: id) {
 }
 
 extern "C" fn window_did_change_key_status(this: &Object, selector: Sel, _: id) {
+    crate::notify_window_state();
     let window_state = unsafe { get_window_state(this) };
     let lock = window_state.lock();
     let is_active = unsafe { lock.native_window.isKeyWindow() == YES };
@@ -2935,6 +3044,12 @@ extern "C" fn make_backing_layer(this: &Object, _: Sel) -> id {
 
 extern "C" fn view_did_change_backing_properties(this: &Object, _: Sel) {
     let window_state = unsafe { get_window_state(this) };
+    let Some(lock) = lock_or_defer(this, &window_state, "viewDidChangeBackingProperties", |view| {
+        update_window_scale_factor(&unsafe { get_window_state(view) })
+    }) else {
+        return;
+    };
+    drop(lock);
     update_window_scale_factor(&window_state);
 }
 
@@ -2947,22 +3062,39 @@ extern "C" fn set_frame_size(this: &Object, _: Sel, size: NSSize) {
     }
 
     let window_state = unsafe { get_window_state(this) };
-    let mut lock = window_state.as_ref().lock();
-
     let new_size = convert(size);
     let old_size = unsafe {
         let old_frame: NSRect = msg_send![this, frame];
         convert(old_frame.size)
     };
-
     if old_size == new_size {
         return;
     }
+    // Locked by a draw: the view takes its size now, the renderer on the next turn.
+    let Some(lock) = lock_or_defer(this, &window_state, "setFrameSize", |view| {
+        let frame: NSRect = unsafe { msg_send![view as *const Object as id, frame] };
+        let window_state = unsafe { get_window_state(view) };
+        let lock = window_state.lock();
+        resize_renderer(&window_state, lock, convert(frame.size));
+    }) else {
+        unsafe {
+            let _: () = msg_send![super(this, class!(NSView)), setFrameSize: size];
+        }
+        return;
+    };
 
     unsafe {
         let _: () = msg_send![super(this, class!(NSView)), setFrameSize: size];
     }
+    resize_renderer(&window_state, lock, new_size);
+}
 
+/// The renderer follows the view's new size, then the resize callback runs unlocked.
+fn resize_renderer(
+    window_state: &Arc<Mutex<MacWindowState>>,
+    mut lock: parking_lot::MutexGuard<'_, MacWindowState>,
+    new_size: Size<Pixels>,
+) {
     let scale_factor = lock.scale_factor();
     let drawable_size = new_size.to_device_pixels(scale_factor);
     lock.renderer.update_drawable_size(drawable_size);
@@ -2978,7 +3110,12 @@ extern "C" fn set_frame_size(this: &Object, _: Sel, size: NSSize) {
 
 extern "C" fn display_layer(this: &Object, _: Sel, _: id) {
     let window_state = unsafe { get_window_state(this) };
-    let mut lock = window_state.lock();
+    // Locked by a draw: display again on the next turn.
+    let Some(mut lock) = lock_or_defer(this, &window_state, "displayLayer", |view| unsafe {
+        let _: () = msg_send![view as *const Object as id, setNeedsDisplay: YES];
+    }) else {
+        return;
+    };
     if let Some(mut callback) = lock.request_frame_callback.take() {
         lock.renderer.set_presents_with_transaction(true);
         lock.stop_display_link();
@@ -2996,11 +3133,31 @@ extern "C" fn step(view: *mut c_void) {
     let view = view as id;
     let window_state = unsafe { get_window_state(&*view) };
     let mut lock = window_state.lock();
+    let now = Instant::now();
+    lock.frame_watch.last_step = Some(now);
+    lock.frame_watch.repairs_in_a_row = 0;
+    FRAMES.fetch_add(1, Ordering::Relaxed);
+    let options = RequestFrameOptions {
+        // Present a scene whose draw got no drawable again, backing off while
+        // the compositor keeps every drawable.
+        require_presentation: lock.frame_watch.dropped_frame_at.is_some_and(|at|
+            lock.renderer.drawable_is_ready()
+                || (watchdog_mode() == WatchdogMode::Repair
+                    && now.duration_since(at) >= lock.frame_watch.dropped_frame_retry())),
+        force_render: false,
+    };
+    if options.require_presentation {
+        lock.frame_watch.dropped_frame_at = None;
+        REPRESENTED_FRAMES.fetch_add(1, Ordering::Relaxed);
+    }
 
     if let Some(mut callback) = lock.request_frame_callback.take() {
         drop(lock);
-        callback(Default::default());
-        window_state.lock().request_frame_callback = Some(callback);
+        callback(options);
+        let mut lock = window_state.lock();
+        lock.request_frame_callback = Some(callback);
+        // A long draw is not a stall: count from when it ended.
+        lock.frame_watch.last_step = Some(Instant::now());
     }
 }
 
@@ -3171,12 +3328,16 @@ extern "C" fn do_command_by_selector(this: &Object, _: Sel, _: Sel) {
 }
 
 extern "C" fn view_did_change_effective_appearance(this: &Object, _: Sel) {
+    crate::notify_window_state();
     unsafe {
         let state = get_window_state(this);
-        let appearance_changed_callback = {
-            let mut lock = state.as_ref().lock();
-            lock.appearance_changed_callback.take()
+        let Some(mut lock) = lock_or_defer(this, &state, "viewDidChangeEffectiveAppearance", |view| {
+            view_did_change_effective_appearance(view, sel!(viewDidChangeEffectiveAppearance))
+        }) else {
+            return;
         };
+        let appearance_changed_callback = lock.appearance_changed_callback.take();
+        drop(lock);
 
         if let Some(mut callback) = appearance_changed_callback {
             callback();
@@ -3206,9 +3367,10 @@ extern "C" fn accepts_first_mouse(this: &Object, _: Sel, _: id) -> BOOL {
 // enabled regardless.
 extern "C" fn opaque_rect_for_window_move_when_in_titlebar(this: &Object, _: Sel) -> NSRect {
     let zero_rect = NSRect::new(NSPoint::new(0., 0.), NSSize::new(0., 0.));
-    let window_state = unsafe { get_window_state(this) };
-    let app_owns_titlebar_drag = window_state.as_ref().lock().app_owns_titlebar_drag;
-    if app_owns_titlebar_drag {
+    // Asked while AppKit updates window-move regions, also inside a draw: read the
+    // view's copy, never the window lock (ADE-110).
+    let app_owns_titlebar_drag: BOOL = unsafe { *this.get_ivar(APP_OWNS_TITLEBAR_DRAG_IVAR) };
+    if app_owns_titlebar_drag == YES {
         unsafe { msg_send![this, bounds] }
     } else {
         zero_rect
@@ -3582,4 +3744,344 @@ mod tests {
     fn display_id_for_screen_returns_none_for_null_screen() {
         assert_eq!(display_id_for_screen(nil), None);
     }
+}
+
+// Frame watchdog (Koko). A window draws only when its display's CVDisplayLink
+// calls `step`. AppKit re-subscribes it to the link on occlusion, screen and
+// key changes only, so a link that stops calling back (display sleep, display
+// reconfiguration), a subscription to a display the window has left, or a
+// window left unsubscribed (no screen while displays were reconfigured)
+// freezes the UI until the window is minimized, changes Space, moves to another
+// display or becomes key again; moving it on the same display does not help. The
+// embedded host pumps events at least every 100 ms whether or not frames
+// arrive, so `pump_events` checks every visible window here: no timer of its
+// own. `KOKO_FRAME_WATCHDOG=0` turns it off, `=log` only reports.
+
+/// How long a visible window may go without a frame before it counts as stalled.
+const FRAME_STALL: Duration = Duration::from_millis(250);
+
+#[derive(Default)]
+struct FrameWatch {
+    /// The last display-link frame request (`step`).
+    last_step: Option<Instant>,
+    /// The last subscribe/unsubscribe; a stall is measured from the later of the two.
+    armed_at: Option<Instant>,
+    /// Watchdog repairs since the last frame; each doubles the wait before the next.
+    repairs_in_a_row: u32,
+    /// A draw that got no drawable and has not been presented since.
+    dropped_frame_at: Option<Instant>,
+    dropped_in_a_row: u32,
+}
+
+impl FrameWatch {
+    fn dropped_frame_retry(&self) -> Duration {
+        Duration::from_millis(100) * (1 << self.dropped_in_a_row.saturating_sub(1).min(4))
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum WatchdogMode {
+    Off,
+    Log,
+    Repair,
+}
+
+fn watchdog_mode() -> WatchdogMode {
+    static MODE: std::sync::OnceLock<WatchdogMode> = std::sync::OnceLock::new();
+    *MODE.get_or_init(|| match std::env::var("KOKO_FRAME_WATCHDOG").as_deref() {
+        Ok("0") => WatchdogMode::Off,
+        Ok("log") => WatchdogMode::Log,
+        _ => WatchdogMode::Repair,
+    })
+}
+
+static FRAMES: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+static REPRESENTED_FRAMES: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// What the frame watchdog has seen in this process.
+#[derive(Clone, Debug, Default)]
+pub struct FrameWatchdogReport {
+    /// Display-link frame requests served (`step`), all windows.
+    pub frames: u64,
+    /// Stalled visible windows found.
+    pub stalls: u64,
+    /// Stalls repaired (re-subscribed, link restarted or recreated).
+    pub repairs: u64,
+    /// Draws that got no drawable, waits for one over 100 ms, longest wait (µs).
+    pub dropped_frames: u64,
+    /// Scenes presented again after their draw got no drawable.
+    pub represented_frames: u64,
+    pub slow_drawables: u64,
+    pub max_drawable_wait_us: u64,
+    /// The last stall, in words.
+    pub last_stall: Option<String>,
+    /// Drawable starvation (`gpui_apple` `drawable_gate.rs`): episodes in which the
+    /// compositor held every drawable, the ones that ended, draws skipped instead of
+    /// blocking in nextDrawable, layer kicks, and the last episode in words.
+    pub drawable_starvations: u64,
+    pub drawable_recoveries: u64,
+    pub starved_skips: u64,
+    pub drawable_kicks: u64,
+    pub last_starvation: Option<String>,
+}
+
+static WATCHDOG_REPORT: std::sync::Mutex<FrameWatchdogReport> = std::sync::Mutex::new(FrameWatchdogReport {
+    frames: 0,
+    stalls: 0,
+    repairs: 0,
+    dropped_frames: 0,
+    represented_frames: 0,
+    slow_drawables: 0,
+    max_drawable_wait_us: 0,
+    last_stall: None,
+    drawable_starvations: 0,
+    drawable_recoveries: 0,
+    starved_skips: 0,
+    drawable_kicks: 0,
+    last_starvation: None,
+});
+
+pub fn frame_watchdog_report() -> FrameWatchdogReport {
+    let [dropped_frames, slow_drawables, max_drawable_wait_us] =
+        gpui_apple::metal_renderer::drawable_stats();
+    let ([drawable_starvations, drawable_recoveries, starved_skips, drawable_kicks], last_starvation) =
+        gpui_apple::metal_renderer::starvation_stats();
+    FrameWatchdogReport {
+        drawable_starvations,
+        drawable_recoveries,
+        starved_skips,
+        drawable_kicks,
+        last_starvation,
+        frames: FRAMES.load(Ordering::Relaxed),
+        represented_frames: REPRESENTED_FRAMES.load(Ordering::Relaxed),
+        dropped_frames,
+        slow_drawables,
+        max_drawable_wait_us,
+        ..WATCHDOG_REPORT.lock().unwrap_or_else(std::sync::PoisonError::into_inner).clone()
+    }
+}
+
+thread_local! {
+    static WATCHED_WINDOWS: RefCell<Vec<Weak<Mutex<MacWindowState>>>> = const { RefCell::new(Vec::new()) };
+    static LAST_WATCHDOG_CHECK: Cell<Option<Instant>> = const { Cell::new(None) };
+}
+
+fn watch_window_frames(state: &Arc<Mutex<MacWindowState>>) {
+    static SCREEN_OBSERVERS: std::sync::Once = std::sync::Once::new();
+    SCREEN_OBSERVERS.call_once(|| unsafe {
+        // Displays rearranged, a mode or resolution changed, or the screens woke:
+        // re-subscribe every visible window to the display it is on now instead of
+        // waiting for the watchdog. The blocks live as long as the process.
+        let queue: id = msg_send![class!(NSOperationQueue), mainQueue];
+        let app_center: id = msg_send![class!(NSNotificationCenter), defaultCenter];
+        let workspace: id = msg_send![class!(NSWorkspace), sharedWorkspace];
+        let workspace_center: id = msg_send![workspace, notificationCenter];
+        for (center, name) in [
+            (app_center, "NSApplicationDidChangeScreenParametersNotification"),
+            (workspace_center, "NSWorkspaceScreensDidWakeNotification"),
+            (workspace_center, "NSWorkspaceDidWakeNotification"),
+        ] {
+            let block = ConcreteBlock::new(move |_: id| resubscribe_visible_windows(name)).copy();
+            let _: id = msg_send![center, addObserverForName: ns_string(name) object: nil queue: queue usingBlock: &*block];
+            mem::forget(block);
+        }
+    });
+    WATCHED_WINDOWS.with_borrow_mut(|windows| {
+        windows.retain(|window| window.strong_count() > 0);
+        windows.push(Arc::downgrade(state));
+    });
+}
+
+fn watched_windows() -> Vec<Arc<Mutex<MacWindowState>>> {
+    WATCHED_WINDOWS.with_borrow_mut(|windows| {
+        windows.retain(|window| window.strong_count() > 0);
+        windows.iter().filter_map(Weak::upgrade).collect()
+    })
+}
+
+fn window_is_visible(window: id) -> bool {
+    unsafe {
+        let miniaturized: BOOL = msg_send![window, isMiniaturized];
+        miniaturized == NO
+            && window
+                .occlusionState()
+                .contains(NSWindowOcclusionState::NSWindowOcclusionStateVisible)
+    }
+}
+
+fn resubscribe_visible_windows(reason: &str) {
+    if watchdog_mode() != WatchdogMode::Repair {
+        return;
+    }
+    for state in watched_windows() {
+        let Some(mut lock) = state.try_lock() else {
+            continue;
+        };
+        if lock.closed.load(Ordering::Acquire) || !window_is_visible(lock.native_window) {
+            continue;
+        }
+        log::debug!("frame watchdog: {reason}: re-subscribing the window to its display");
+        lock.start_display_link();
+    }
+}
+
+#[derive(Clone, Copy, Debug)]
+enum FrameStall {
+    /// Visible, but subscribed to no display link.
+    Unsubscribed,
+    /// Subscribed to a display other than the one the window is on.
+    StaleDisplay(CGDirectDisplayID),
+    /// Subscribed to the right display, whose link has stopped calling back.
+    SilentLink(CGDirectDisplayID),
+}
+
+/// Called by the embedded host's `pump_events`; checks at most every 100 ms.
+pub(crate) fn check_frame_stalls() {
+    let mode = watchdog_mode();
+    if mode == WatchdogMode::Off {
+        return;
+    }
+    let now = Instant::now();
+    if LAST_WATCHDOG_CHECK.get().is_some_and(|at| now.duration_since(at) < Duration::from_millis(100)) {
+        return;
+    }
+    LAST_WATCHDOG_CHECK.set(Some(now));
+    for state in watched_windows() {
+        inject_stall_for_test(&state, now);
+        check_window_frames(&state, mode, now);
+    }
+}
+
+/// `KOKO_FRAME_STALL_TEST=<fault>:<ms>` puts a visible window into one of the
+/// stalled states every <ms>, for the on-screen check (`native/frame-stall-check.ts`):
+/// `silent-link` stops its display's link behind the registry's back,
+/// `dead-link` makes that link ignore every later callback (only a new link helps),
+/// `unsubscribe` drops its subscription without an occlusion change.
+fn inject_stall_for_test(state: &Arc<Mutex<MacWindowState>>, now: Instant) {
+    static FAULT: std::sync::OnceLock<Option<(String, Duration)>> = std::sync::OnceLock::new();
+    let Some((fault, every)) = FAULT.get_or_init(|| {
+        let value = std::env::var("KOKO_FRAME_STALL_TEST").ok()?;
+        let (fault, ms) = value.split_once(':')?;
+        Some((fault.to_string(), Duration::from_millis(ms.parse().ok()?)))
+    }) else {
+        return;
+    };
+    thread_local!(static LAST_FAULT: Cell<Option<Instant>> = const { Cell::new(None) });
+    let Some(last) = LAST_FAULT.get() else {
+        LAST_FAULT.set(Some(now));
+        return;
+    };
+    if now.duration_since(last) < *every {
+        return;
+    }
+    let Some(mut lock) = state.try_lock() else {
+        return;
+    };
+    if !window_is_visible(lock.native_window) {
+        return;
+    }
+    LAST_FAULT.set(Some(now));
+    match fault.as_str() {
+        "silent-link" => {
+            if let Some(display) = lock.frame_source.as_ref().and_then(WindowFrameSource::display_id) {
+                drop(lock);
+                crate::display_link::silence_link_for_test(display);
+                eprintln!("[frame-watchdog] test: silenced the link of display {display}");
+            }
+        }
+        "dead-link" => {
+            if let Some(display) = lock.frame_source.as_ref().and_then(WindowFrameSource::display_id) {
+                crate::display_link::kill_link_for_test(display);
+                eprintln!("[frame-watchdog] test: killed the link of display {display}");
+            }
+        }
+        "unsubscribe" => {
+            if let Some(source) = lock.frame_source.as_mut() {
+                source.stop();
+                eprintln!("[frame-watchdog] test: unsubscribed the window");
+            }
+        }
+        _ => {}
+    }
+}
+
+fn check_window_frames(state: &Arc<Mutex<MacWindowState>>, mode: WatchdogMode, now: Instant) {
+    // Never wait: a window busy elsewhere on this thread is not stalled.
+    let Some(mut lock) = state.try_lock() else {
+        return;
+    };
+    if lock.closed.load(Ordering::Acquire)
+        || lock.request_frame_callback.is_none()
+        || !window_is_visible(lock.native_window)
+    {
+        return;
+    }
+    let watch = &lock.frame_watch;
+    let since = watch.last_step.max(watch.armed_at);
+    let quiet = since.map_or(Duration::MAX, |at| now.duration_since(at));
+    if quiet < FRAME_STALL * (1 << watch.repairs_in_a_row.min(4)) {
+        return;
+    }
+    let screen = display_id_for_screen(unsafe { lock.native_window.screen() });
+    let subscribed = lock.frame_source.as_ref().and_then(WindowFrameSource::display_id);
+    let stall = match (subscribed, screen) {
+        (None, _) => FrameStall::Unsubscribed,
+        (Some(display), Some(screen)) if display != screen => FrameStall::StaleDisplay(display),
+        (Some(display), _) => FrameStall::SilentLink(display),
+    };
+    let link = match stall {
+        FrameStall::StaleDisplay(display) | FrameStall::SilentLink(display) => {
+            crate::display_link::link_health(display)
+        }
+        FrameStall::Unsubscribed => None,
+    };
+    let ms = |duration: Option<Duration>| {
+        duration.map_or_else(|| "never".to_string(), |d| format!("{} ms ago", d.as_millis()))
+    };
+    let description = format!(
+        "{stall:?} on screen {}; last frame {}{}{}",
+        screen.map_or_else(|| "none".to_string(), |id| id.to_string()),
+        ms(lock.frame_watch.last_step.map(|at| now.duration_since(at))),
+        link.map_or_else(String::new, |link| format!(
+            "; link running={} (CoreVideo {}), {} subscriber(s), {} callbacks, started {}, last callback {}",
+            link.running,
+            link.core_video_running,
+            link.subscribers,
+            link.callbacks,
+            ms(link.since_start),
+            ms(link.since_callback)
+        )),
+        if mode == WatchdogMode::Repair { "; repairing" } else { "" },
+    );
+    eprintln!("[frame-watchdog] {description}");
+    log::warn!("frame watchdog: {description}");
+    let repair = mode == WatchdogMode::Repair;
+    {
+        let mut report = WATCHDOG_REPORT.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        report.stalls += 1;
+        report.repairs += repair as u64;
+        report.last_stall = Some(description);
+    }
+    let attempt = lock.frame_watch.repairs_in_a_row;
+    lock.frame_watch.repairs_in_a_row = attempt.saturating_add(1);
+    lock.frame_watch.armed_at = Some(now);
+    if repair {
+        lock.stop_display_link();
+        if let FrameStall::SilentLink(display) = stall {
+            // First a restart; a link still silent after that is replaced. Past
+            // two replacements only re-subscribe, so a dead display leaks no more.
+            crate::display_link::restart_link(display, (1..=2).contains(&attempt)).log_err();
+        }
+        lock.start_display_link();
+    }
+    let view = lock.native_view.as_ptr() as *mut c_void;
+    drop(lock);
+    if repair {
+        // Serve the frame the window has been waiting for now; the link takes
+        // over from the next one. This frame is not the link recovering, so the
+        // repair count stays and a link still silent next time gets replaced.
+        step(view);
+        state.lock().frame_watch.repairs_in_a_row = attempt.saturating_add(1);
+    }
+    crate::notify_window_state();
 }
