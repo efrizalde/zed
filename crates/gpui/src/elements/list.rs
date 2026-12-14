@@ -61,6 +61,69 @@ impl std::fmt::Debug for ListState {
     }
 }
 
+struct SmoothWheelState {
+    remaining: Point<Pixels>,
+    height: Pixels,
+    view_id: EntityId,
+    last_tick: std::time::Instant,
+    scheduled: bool,
+}
+
+fn step_smooth_wheel(list_state: ListState, window: &mut Window, cx: &mut App) {
+    let (step, scroll_top, height, view_id, schedule_next) = {
+        let mut inner = list_state.0.borrow_mut();
+        let Some(mut smooth) = inner.smooth_scroll.take() else {
+            return;
+        };
+        smooth.scheduled = false;
+        let now = std::time::Instant::now();
+        let dt = now
+            .saturating_duration_since(smooth.last_tick)
+            .as_secs_f32()
+            .clamp(0.004, 0.05);
+        smooth.last_tick = now;
+        let alpha = 1.0 - (-dt / 0.085).exp();
+        let mut take = point(px(0.), px(0.));
+        if f32::from(smooth.remaining.y).abs() < 0.75 {
+            take.y = smooth.remaining.y;
+            smooth.remaining.y = px(0.);
+        } else {
+            take.y = smooth.remaining.y * alpha;
+            smooth.remaining.y -= take.y;
+        }
+        if f32::from(smooth.remaining.x).abs() < 0.75 {
+            take.x = smooth.remaining.x;
+            smooth.remaining.x = px(0.);
+        } else {
+            take.x = smooth.remaining.x * alpha;
+            smooth.remaining.x -= take.x;
+        }
+        let still_pending =
+            smooth.remaining.y != px(0.) && inner.can_scroll_by(smooth.height, smooth.remaining.y);
+        let top = inner.logical_scroll_top();
+        let height = smooth.height;
+        let view_id = smooth.view_id;
+        if still_pending {
+            smooth.scheduled = true;
+            inner.smooth_scroll = Some(smooth);
+        }
+        (take, top, height, view_id, still_pending)
+    };
+    if step.y != px(0.) {
+        list_state
+            .0
+            .borrow_mut()
+            .scroll(&scroll_top, height, step, view_id, window, cx);
+    }
+    if schedule_next {
+        let next_state = list_state.clone();
+        window.on_next_frame(move |window, cx| {
+            step_smooth_wheel(next_state, window, cx);
+        });
+        window.refresh();
+    }
+}
+
 struct StateInner {
     last_layout_bounds: Option<Bounds<Pixels>>,
     last_padding: Option<Edges<Pixels>>,
@@ -71,6 +134,8 @@ struct StateInner {
     reset: bool,
     #[allow(clippy::type_complexity)]
     scroll_handler: Option<Box<dyn FnMut(&ListScrollEvent, &mut Window, &mut App)>>,
+    last_reported_visible_range: Option<Range<usize>>,
+    smooth_scroll: Option<SmoothWheelState>,
     scrollbar_drag_start_height: Option<Pixels>,
     measuring_behavior: ListMeasuringBehavior,
     pending_scroll: Option<PendingScroll>,
@@ -329,6 +394,8 @@ impl ListState {
             alignment,
             overdraw,
             scroll_handler: None,
+            last_reported_visible_range: None,
+            smooth_scroll: None,
             reset: false,
             scrollbar_drag_start_height: None,
             measuring_behavior: ListMeasuringBehavior::default(),
@@ -649,6 +716,7 @@ impl ListState {
     pub fn scroll_to_end(&self) {
         let state = &mut *self.0.borrow_mut();
         let item_count = state.items.summary().count;
+        state.smooth_scroll = None;
         state.pending_scroll = None;
         state.logical_scroll_top = Some(ListOffset {
             item_ix: item_count,
@@ -711,6 +779,7 @@ impl ListState {
     /// position while items of unknown height are spliced in above it.
     pub fn scroll_to(&self, mut scroll_top: ListOffset) {
         let state = &mut *self.0.borrow_mut();
+        state.smooth_scroll = None;
         let item_count = state.items.summary().count;
         if scroll_top.item_ix >= item_count {
             scroll_top.item_ix = item_count;
@@ -794,6 +863,7 @@ impl ListState {
     /// as items in the overdraw get measured, and help offset scroll position changes accordingly.
     pub fn scrollbar_drag_started(&self) {
         let mut state = self.0.borrow_mut();
+        state.smooth_scroll = None;
         state.scrollbar_drag_start_height = Some(state.items.summary().height);
     }
 
@@ -1020,17 +1090,23 @@ impl StateInner {
             self.follow_state.stop_following();
         }
 
+        let post_scroll_top = self.logical_scroll_top();
+        let visible_range = Self::visible_range(&self.items, height, &post_scroll_top);
+        let count = self.items.summary().count;
+        let is_scrolled = self.logical_scroll_top.is_some();
+        let is_following_tail = matches!(
+            self.follow_state,
+            FollowState::Tail { is_following: true }
+        );
+        self.last_reported_visible_range = Some(visible_range.clone());
+
         if let Some(handler) = self.scroll_handler.as_mut() {
-            let visible_range = Self::visible_range(&self.items, height, scroll_top);
             handler(
                 &ListScrollEvent {
                     visible_range,
-                    count: self.items.summary().count,
-                    is_scrolled: self.logical_scroll_top.is_some(),
-                    is_following_tail: matches!(
-                        self.follow_state,
-                        FollowState::Tail { is_following: true }
-                    ),
+                    count,
+                    is_scrolled,
+                    is_following_tail,
                 },
                 window,
                 cx,
@@ -1486,6 +1562,7 @@ impl StateInner {
     // Scrollbar support
 
     fn set_offset_from_scrollbar(&mut self, point: Point<Pixels>) {
+        self.smooth_scroll = None;
         let Some(bounds) = self.last_layout_bounds else {
             return;
         };
@@ -1732,6 +1809,37 @@ impl Element for List {
         let list_state = self.state.clone();
         let height = bounds.size.height;
         let scroll_top = prepaint.layout.scroll_top;
+        {
+            let painted_range = {
+                let state = list_state.0.borrow();
+                StateInner::visible_range(&state.items, height, &scroll_top)
+            };
+            let mut state = list_state.0.borrow_mut();
+            if state.last_reported_visible_range.as_ref() != Some(&painted_range) {
+                state.last_reported_visible_range = Some(painted_range.clone());
+                let count = state.items.summary().count;
+                let is_scrolled = state.logical_scroll_top.is_some();
+                let is_following_tail =
+                    matches!(state.follow_state, FollowState::Tail { is_following: true });
+                if let Some(mut handler) = state.scroll_handler.take() {
+                    drop(state);
+                    handler(
+                        &ListScrollEvent {
+                            visible_range: painted_range,
+                            count,
+                            is_scrolled,
+                            is_following_tail,
+                        },
+                        window,
+                        cx,
+                    );
+                    let mut state = list_state.0.borrow_mut();
+                    if state.scroll_handler.is_none() {
+                        state.scroll_handler = Some(handler);
+                    }
+                }
+            }
+        }
         let hitbox_id = prepaint.hitbox.id;
         let mut accumulated_scroll_delta = ScrollDelta::default();
         // Koko: wheel latching (`window/scroll_latch.rs`), keyed by the list's shared state.
@@ -1740,12 +1848,63 @@ impl Element for List {
             if phase == DispatchPhase::Bubble
                 && (hitbox_id.should_handle_scroll(window) || window.scroll_latched_to(latch_key))
             {
-                let delta_y = event.delta.pixel_delta(px(20.)).y;
-                if delta_y == px(0.) { return; }
+                let smooth_discrete = !event.delta.precise()
+                    && std::env::var("KOKO_SMOOTH_WHEEL").as_deref() != Ok("0");
+                let line_height = if smooth_discrete { px(36.) } else { px(20.) };
+                let delta_y = event.delta.pixel_delta(line_height).y;
+                if delta_y == px(0.) {
+                    return;
+                }
                 let can_scroll = list_state.0.borrow().can_scroll_by(height, delta_y);
-                if !window.latch_scroll(latch_key, point(px(0.), delta_y), can_scroll) { return; }
+                if !window.latch_scroll(latch_key, point(px(0.), delta_y), can_scroll) {
+                    return;
+                }
+                if smooth_discrete {
+                    let target = event.delta.pixel_delta(line_height);
+                    let schedule = {
+                        let mut inner = list_state.0.borrow_mut();
+                        let now = std::time::Instant::now();
+                        let merge = |old: Pixels, new: Pixels, max_mag: Pixels| {
+                            if new == px(0.) {
+                                old
+                            } else if old.signum() == new.signum() {
+                                (old + new).clamp(-max_mag, max_mag)
+                            } else {
+                                new
+                            }
+                        };
+                        let max_carry = (height * 4.0).max(px(480.));
+                        let smooth = inner.smooth_scroll.get_or_insert(SmoothWheelState {
+                            remaining: point(px(0.), px(0.)),
+                            height,
+                            view_id: current_view,
+                            last_tick: now,
+                            scheduled: false,
+                        });
+                        smooth.remaining.x = merge(smooth.remaining.x, target.x, max_carry);
+                        smooth.remaining.y = merge(smooth.remaining.y, target.y, max_carry);
+                        smooth.height = height;
+                        smooth.view_id = current_view;
+                        if !smooth.scheduled {
+                            smooth.last_tick = now;
+                            smooth.scheduled = true;
+                            true
+                        } else {
+                            false
+                        }
+                    };
+                    if schedule {
+                        let next_state = list_state.clone();
+                        window.on_next_frame(move |window, cx| {
+                            step_smooth_wheel(next_state, window, cx);
+                        });
+                        window.refresh();
+                    }
+                    return;
+                }
+                list_state.0.borrow_mut().smooth_scroll = None;
                 accumulated_scroll_delta = accumulated_scroll_delta.coalesce(event.delta);
-                let pixel_delta = accumulated_scroll_delta.pixel_delta(px(20.));
+                let pixel_delta = accumulated_scroll_delta.pixel_delta(line_height);
                 list_state.0.borrow_mut().scroll(
                     &scroll_top,
                     height,
@@ -3152,5 +3311,46 @@ mod test {
             offset_in_item: px(0.),
         });
         assert_eq!(state.scroll_px_offset_for_scrollbar().y, px(-3200.));
+    }
+
+    #[gpui::test]
+    fn test_visible_range_emitted_after_scroll_and_paint(cx: &mut TestAppContext) {
+        let cx = cx.add_empty_window();
+        let state = ListState::new(20, crate::ListAlignment::Top, px(0.));
+        let events = std::rc::Rc::new(std::cell::RefCell::new(Vec::<std::ops::Range<usize>>::new()));
+        let events_for_handler = events.clone();
+        state.set_scroll_handler(move |event, _, _| {
+            events_for_handler.borrow_mut().push(event.visible_range.clone());
+        });
+
+        struct TestView(ListState);
+        impl Render for TestView {
+            fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+                list(self.0.clone(), |_, _, _| {
+                    div().h(px(50.)).w_full().into_any()
+                })
+                .w_full()
+                .h_full()
+            }
+        }
+
+        let view = cx.update(|_, cx| cx.new(|_| TestView(state.clone())));
+        cx.draw(point(px(0.), px(0.)), size(px(100.), px(200.)), |_, _| {
+            view.clone().into_any_element()
+        });
+
+        let initial_last = events.borrow().last().cloned();
+        assert_eq!(initial_last, Some(0..4));
+
+        // Programmatic scroll followed by draw should emit the new visible range during paint.
+        state.scroll_to(crate::ListOffset {
+            item_ix: 6,
+            offset_in_item: px(0.),
+        });
+        cx.draw(point(px(0.), px(0.)), size(px(100.), px(200.)), |_, _| {
+            view.clone().into_any_element()
+        });
+
+        assert_eq!(events.borrow().last().cloned(), Some(6..10));
     }
 }

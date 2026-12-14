@@ -30,6 +30,17 @@ use super::{Stateful, StatefulInteractiveElement};
 
 /// The delay before showing the loading state.
 pub const LOADING_DELAY: Duration = Duration::from_millis(200);
+const DEFAULT_ANIMATED_FRAME_DELAY: Duration = Duration::from_millis(100);
+const MIN_ANIMATED_FRAME_DELAY: Duration = Duration::from_millis(16);
+
+fn normalized_frame_delay(delay: image::Delay) -> Duration {
+    let duration = Duration::from(delay);
+    if duration.is_zero() {
+        DEFAULT_ANIMATED_FRAME_DELAY
+    } else {
+        duration.max(MIN_ANIMATED_FRAME_DELAY)
+    }
+}
 
 /// A type alias to the resource loader that the `img()` element uses.
 ///
@@ -253,6 +264,7 @@ impl DerefMut for Stateful<Img> {
 struct ImgState {
     frame_index: usize,
     last_frame_time: Option<Instant>,
+    pending_frame_timer: Option<(usize, Task<()>)>,
     started_loading: Option<(Instant, Task<()>)>,
 }
 
@@ -301,6 +313,7 @@ impl Element for Img {
                 state.unwrap_or(ImgState {
                     frame_index: 0,
                     last_frame_time: None,
+                    pending_frame_timer: None,
                     started_loading: None,
                 })
             });
@@ -334,22 +347,55 @@ impl Element for Img {
                                         if let Some(last_frame_time) = state.last_frame_time {
                                             let elapsed = current_time - last_frame_time;
                                             let frame_duration =
-                                                Duration::from(data.delay(state.frame_index));
+                                                normalized_frame_delay(data.delay(state.frame_index));
 
                                             if elapsed >= frame_duration {
                                                 state.frame_index =
                                                     (state.frame_index + 1) % frame_count;
+                                                let remainder =
+                                                    (elapsed - frame_duration).min(frame_duration);
                                                 state.last_frame_time =
-                                                    Some(current_time - (elapsed - frame_duration));
+                                                    Some(current_time - remainder);
+                                                state.pending_frame_timer = None;
                                             }
                                         } else {
                                             state.last_frame_time = Some(current_time);
+                                            state.pending_frame_timer = None;
+                                        }
+
+                                        if state
+                                            .pending_frame_timer
+                                            .as_ref()
+                                            .is_none_or(|(ix, _)| *ix != state.frame_index)
+                                        {
+                                            let frame_duration = normalized_frame_delay(
+                                                data.delay(state.frame_index),
+                                            );
+                                            let elapsed = state
+                                                .last_frame_time
+                                                .map(|t| current_time.saturating_duration_since(t))
+                                                .unwrap_or_default();
+                                            let wait = frame_duration
+                                                .saturating_sub(elapsed)
+                                                .max(MIN_ANIMATED_FRAME_DELAY);
+                                            let current_view = window.current_view();
+                                            let task = window.spawn(cx, async move |cx| {
+                                                cx.background_executor().timer(wait).await;
+                                                cx.update(move |_, cx| {
+                                                    cx.notify(current_view);
+                                                })
+                                                .ok();
+                                            });
+                                            state.pending_frame_timer =
+                                                Some((state.frame_index, task));
                                         }
                                     } else {
                                         state.last_frame_time = None;
+                                        state.pending_frame_timer = None;
                                     }
                                 } else {
                                     state.last_frame_time = None;
+                                    state.pending_frame_timer = None;
                                 }
                                 state.started_loading = None;
                                 frame_index = state.frame_index;
@@ -388,14 +434,6 @@ impl Element for Img {
                                     _ => Length::Definite(image_size.height.into()),
                                 };
                             }
-
-                            if global_id.is_some()
-                                && data.frame_count() > 1
-                                && window.is_window_active()
-                                && !cx.reduce_motion()
-                            {
-                                window.request_animation_frame();
-                            }
                         }
                         Some(_err) => {
                             if let Some(fallback) = self.style.fallback.as_ref() {
@@ -404,11 +442,13 @@ impl Element for Img {
                                 layout_state.replacement = Some(element);
                             }
                             if let Some(state) = &mut state {
+                                state.pending_frame_timer = None;
                                 state.started_loading = None;
                             }
                         }
                         None => {
                             if let Some(state) = &mut state {
+                                state.pending_frame_timer = None;
                                 if let Some((started_loading, _)) = state.started_loading {
                                     if started_loading.elapsed() > LOADING_DELAY
                                         && let Some(loading) = self.style.loading.as_ref()
@@ -1006,6 +1046,22 @@ mod tests {
                 .id(TEST_IMG_ID)
                 .into_any_element()
         });
+    }
+
+    #[test]
+    fn normalized_frame_delay_defaults_zero_and_clamps_minimum() {
+        assert_eq!(
+            normalized_frame_delay(image::Delay::from_numer_denom_ms(0, 1)),
+            DEFAULT_ANIMATED_FRAME_DELAY
+        );
+        assert_eq!(
+            normalized_frame_delay(image::Delay::from_numer_denom_ms(5, 1)),
+            MIN_ANIMATED_FRAME_DELAY
+        );
+        assert_eq!(
+            normalized_frame_delay(image::Delay::from_numer_denom_ms(80, 1)),
+            Duration::from_millis(80)
+        );
     }
 }
 
