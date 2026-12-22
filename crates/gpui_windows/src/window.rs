@@ -1032,6 +1032,15 @@ impl PlatformWindow for WindowsWindow {
             .log_err();
     }
 
+    fn set_composition_root(&self, root: *mut std::ffi::c_void) -> bool {
+        self.state
+            .renderer
+            .borrow_mut()
+            .set_composition_root(root)
+            .log_err()
+            .unwrap_or(false)
+    }
+
     #[cfg(any(test, feature = "test-support"))]
     fn render_to_image(&self, scene: &Scene) -> anyhow::Result<image::RgbaImage> {
         self.state

@@ -58,6 +58,8 @@ pub(crate) struct DirectXRenderer {
     rounded_clips: Option<(ID3D11Buffer, Option<ID3D11ShaderResourceView>, usize)>,
     /// Koko: the scene backdrop filter (`directx_backdrop.rs`), created with the first filter.
     backdrop: Option<DirectXBackdrop>,
+    /// Koko: where frames go instead of the swap chain once a web page is composed over the window (`directx_stage.rs`).
+    stage: Option<CompositionStage>,
 }
 
 /// Direct3D objects
@@ -198,6 +200,7 @@ impl DirectXRenderer {
             width: 1,
             height: 1,
             skip_draws: false,
+            stage: None,
             rounded_clips: None,
             backdrop: None,
         })
@@ -247,8 +250,48 @@ impl DirectXRenderer {
         Ok(())
     }
 
+    /// Koko: see `Window::set_composition_root`.
+    pub(crate) fn set_composition_root(&mut self, root: *mut std::ffi::c_void) -> Result<bool> {
+        // SAFETY: the caller lends a live COM pointer, or null.
+        let Some(root) = (unsafe { windows::core::IUnknown::from_raw_borrowed(&root) }) else {
+            return Ok(false);
+        };
+        let (Some(devices), Some(_)) = (&self.devices, &self.direct_composition) else {
+            return Ok(false);
+        };
+        if self.stage.as_ref().is_some_and(|stage| stage.is_for(root)) {
+            return Ok(false);
+        }
+        self.stage = Some(CompositionStage::new(root, &devices.device, (self.width, self.height))?);
+        Ok(true)
+    }
+
     #[inline]
     fn present(&mut self) -> Result<()> {
+        if let Some(stage) = &mut self.stage {
+            let resources = self.resources.as_ref().context("resources missing")?;
+            let devices = self.devices.as_ref().context("devices missing")?;
+            let frame = resources.render_target.as_ref().context("render target missing")?;
+            match stage.draw(&devices.device_context, frame, (self.width, self.height)) {
+                // Both show the first frame: the surface may appear a moment later than the swap chain would go.
+                Ok(()) if stage.frames > 1 => {
+                    if stage.frames == 2
+                        && let Some(composition) = &self.direct_composition
+                    {
+                        composition.clear()?;
+                    }
+                    return Ok(());
+                }
+                Ok(()) => {}
+                Err(error) => {
+                    log::error!("drawing into the composition surface failed: {error:#}");
+                    self.stage = None;
+                    if let Some(composition) = &self.direct_composition {
+                        composition.set_swap_chain(&resources.swap_chain)?;
+                    }
+                }
+            }
+        }
         let result = unsafe {
             self.resources
                 .as_ref()
@@ -331,6 +374,7 @@ impl DirectXRenderer {
         self.direct_composition = direct_composition;
         self.rounded_clips = None;
         self.backdrop = None;
+        self.stage = None;
         self.skip_draws = true;
         Ok(())
     }
@@ -1067,6 +1111,17 @@ impl DirectComposition {
         unsafe {
             self.comp_visual.SetContent(swap_chain)?;
             self.comp_target.SetRoot(&self.comp_visual)?;
+            self.comp_device.Commit()?;
+        }
+        Ok(())
+    }
+}
+
+impl DirectComposition {
+    /// Koko: takes the swap chain off the screen.
+    fn clear(&self) -> Result<()> {
+        unsafe {
+            self.comp_visual.SetContent(None)?;
             self.comp_device.Commit()?;
         }
         Ok(())

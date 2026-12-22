@@ -3445,6 +3445,15 @@ impl Window {
         self.present();
     }
 
+    /// Koko, Windows only: draw this window into the visual tree of whatever is composed over it (an embedded web page),
+    /// so that a frame and the visuals moved with it reach the screen together. `root` is a borrowed
+    /// `Windows.UI.Composition.ContainerVisual` at the client origin. The window stays there until its device is lost,
+    /// so the caller passes the root again while it matters. Answers true when this call moved it: the caller then
+    /// asks for one more frame, with which the swap chain leaves the screen.
+    pub fn set_composition_root(&self, root: *mut std::ffi::c_void) -> bool {
+        self.platform_window.set_composition_root(root)
+    }
+
     /// Presents the most recently drawn frame if it hasn't been presented yet.
     ///
     /// Benchmarks drive drawing synchronously rather than through a platform
