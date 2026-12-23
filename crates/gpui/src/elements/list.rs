@@ -120,7 +120,6 @@ fn step_smooth_wheel(list_state: ListState, window: &mut Window, cx: &mut App) {
         window.on_next_frame(move |window, cx| {
             step_smooth_wheel(next_state, window, cx);
         });
-        window.refresh();
     }
 }
 
@@ -1898,7 +1897,6 @@ impl Element for List {
                         window.on_next_frame(move |window, cx| {
                             step_smooth_wheel(next_state, window, cx);
                         });
-                        window.refresh();
                     }
                     return;
                 }
