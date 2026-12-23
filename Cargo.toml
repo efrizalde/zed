@@ -263,6 +263,8 @@ members = [
     "tooling/xtask",
 ]
 default-members = ["crates/zed"]
+# Vendored taffy (see vendor/taffy/PATCHES.md) is a patched dependency, not a member.
+exclude = ["vendor/taffy"]
 
 [workspace.package]
 publish = false
