@@ -3242,7 +3242,7 @@ impl Window {
             self.captured_hitbox = None;
             let clip_scale=self.scale_factor();
             self.rounded_clip_pool.seed(&mut self.next_frame.scene,clip_scale);
-            self.draw_roots(cx);
+            self.draw_roots(cx, koko_started.is_some());
             if self.captured_identity.is_some() && self.captured_hitbox.is_none() {
                 self.captured_identity = None;
             }
@@ -3512,7 +3512,7 @@ impl Window {
         self.debug_frame_overlay.stats()
     }
 
-    fn draw_roots(&mut self, cx: &mut App) {
+    fn draw_roots(&mut self, cx: &mut App, measure: bool) {
         self.invalidator.set_phase(DrawPhase::Prepaint);
         self.tooltip_bounds.take();
 
@@ -3544,8 +3544,10 @@ impl Window {
         // stretches to fill the viewport unless explicitly sized, window roots
         // fill the window when their size is `auto`.
         let scale_factor = self.scale_factor();
+        let started = measure.then(std::time::Instant::now);
         let mut root_element = self.root.as_ref().unwrap().clone().into_any_element();
         let root_layout_id = root_element.request_layout(self, cx);
+        let requested = measure.then(std::time::Instant::now);
         self.layout_engine
             .as_mut()
             .unwrap()
@@ -3587,6 +3589,7 @@ impl Window {
         };
 
         // Now actually paint the elements.
+        let prepainted = measure.then(std::time::Instant::now);
         self.invalidator.set_phase(DrawPhase::Paint);
         root_element.paint(self, cx);
 
@@ -3605,6 +3608,17 @@ impl Window {
 
         #[cfg(any(feature = "inspector", debug_assertions))]
         self.paint_inspector_hitbox(cx);
+
+        // Virtual lists build visible rows during prepaint. Layout time is
+        // included in these phases and reported separately by koko-work.
+        if let (Some(start), Some(request), Some(prepaint)) = (started, requested, prepainted) {
+            eprintln!(
+                "[koko-roots] requestMs={:.3} prepaintMs={:.3} paintMs={:.3}",
+                (request - start).as_secs_f64() * 1000.,
+                (prepaint - request).as_secs_f64() * 1000.,
+                prepaint.elapsed().as_secs_f64() * 1000.,
+            );
+        }
 
         // a11y may have been activated/deactivated halfway through the frame
         let a11y_active_start_of_frame = self.a11y.is_active();

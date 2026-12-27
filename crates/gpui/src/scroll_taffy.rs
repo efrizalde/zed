@@ -42,6 +42,10 @@ impl ScrollLayouts {
         self.nodes = self.entries.values().map(|v| v.nodes.len()).sum();
     }
 }
+fn scroll_layout_debug() -> bool {
+    static DEBUG: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *DEBUG.get_or_init(|| std::env::var_os("KOKO_DEBUG_SCROLL_LAYOUT").is_some())
+}
 impl TaffyLayoutEngine {
     pub(crate) fn scroll_layout_stats(&self) -> (usize, usize) {
         (self.scroll_layouts.hits, self.scroll_layouts.reused_nodes)
@@ -49,13 +53,16 @@ impl TaffyLayoutEngine {
     pub(crate) fn cache_scroll_layout(&mut self, id: LayoutId, key: [u64; 3]) {
         self.scroll_layouts.keys.insert(id, key);
     }
-    fn scroll_nodes(&self, root: LayoutId) -> Vec<LayoutId> {
-        let mut out = Vec::new();
+    // Preorder ids under `root`, empty past the node cap. Borrows the child
+    // lists: `TaffyTree::children` would clone one Vec per node on every frame.
+    fn scroll_nodes(&self, root: LayoutId, capacity: usize) -> Vec<LayoutId> {
+        let mut out = Vec::with_capacity(capacity);
         let mut stack = vec![root];
         while let Some(id) = stack.pop() {
             out.push(id);
-            let children = self.taffy.children(id.into()).expect(EXPECT_MESSAGE);
-            stack.extend(children.into_iter().rev().map(LayoutId::from));
+            let start = stack.len();
+            stack.extend(self.taffy.child_ids(id.into()).map(LayoutId::from));
+            stack[start..].reverse();
             if out.len() > 8192 {
                 return Vec::new();
             }
@@ -66,12 +73,12 @@ impl TaffyLayoutEngine {
         let Some(key) = self.scroll_layouts.keys.get(&root).copied() else {
             return false;
         };
-        let ids = self.scroll_nodes(root);
         let Some(mut snapshot) = self.scroll_layouts.entries.remove(&key) else {
             return false;
         };
         self.scroll_layouts.nodes -= snapshot.nodes.len();
-        let debug = std::env::var_os("KOKO_DEBUG_SCROLL_LAYOUT").is_some();
+        let ids = self.scroll_nodes(root, snapshot.nodes.len());
+        let debug = scroll_layout_debug();
         if snapshot.available != available || snapshot.scale != window.scale_factor() || ids.len() != snapshot.nodes.len() {
             if debug {eprintln!("[scroll-layout-miss] root={:?} available={:?}/{:?} nodes={}/{}",key,available,snapshot.available,ids.len(),snapshot.nodes.len());}
             return false;
@@ -106,8 +113,7 @@ impl TaffyLayoutEngine {
         self.scroll_layouts.hits += 1;
         self.scroll_layouts.reused_nodes += ids.len();
         self.computed_layouts.insert(root);
-        static DEBUG: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-        if *DEBUG.get_or_init(|| std::env::var_os("KOKO_DEBUG_SCROLL_LAYOUT").is_some()) {
+        if debug {
             eprintln!("[scroll-layout] hit nodes={}", ids.len());
         }
         snapshot.frame = self.scroll_layouts.frame;
@@ -119,8 +125,11 @@ impl TaffyLayoutEngine {
         let Some(key) = self.scroll_layouts.keys.get(&root).copied() else {
             return;
         };
-        let ids = self.scroll_nodes(root);
-        if ids.is_empty() || self.scroll_layouts.entries.len() >= 128 || self.scroll_layouts.nodes + ids.len() > 16384 {
+        if self.scroll_layouts.entries.len() >= 128 {
+            return;
+        }
+        let ids = self.scroll_nodes(root, 0);
+        if ids.is_empty() || self.scroll_layouts.nodes + ids.len() > 16384 {
             return;
         }
         let mut nodes = Vec::with_capacity(ids.len());

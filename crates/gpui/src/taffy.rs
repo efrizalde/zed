@@ -234,13 +234,7 @@ impl TaffyLayoutEngine {
             while let Some(id) = stack.pop() {
                 self.absolute_layout_bounds.remove(&id);
                 self.absolute_outer_origins.remove(&id);
-                stack.extend(
-                    self.taffy
-                        .children(id.into())
-                        .expect(EXPECT_MESSAGE)
-                        .into_iter()
-                        .map(LayoutId::from),
-                );
+                stack.extend(self.taffy.child_ids(id.into()).map(LayoutId::from));
             }
         }
 
@@ -773,6 +767,18 @@ impl From<Size<Pixels>> for Size<AvailableSpace> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn scroll_nodes_are_preorder() {
+        let mut engine = TaffyLayoutEngine::new();
+        let mut node = |children: &[LayoutId]| {
+            engine.request_layout(Style::default(), Pixels(16.0), 1.0, children)
+        };
+        let (a, b, d) = (node(&[]), node(&[]), node(&[]));
+        let c = node(&[a, b]);
+        let root = node(&[c, d]);
+        assert_eq!(engine.scroll_nodes(root, 0), [root, c, a, b, d]);
+    }
 
     #[test]
     fn border_widths_to_taffy_use_stroke_snapping() {
