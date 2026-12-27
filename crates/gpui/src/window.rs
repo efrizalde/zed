@@ -2267,6 +2267,12 @@ impl Window {
         self.focus_enabled = false;
     }
 
+    /// Keep a clipped control in keyboard order during paint. Its owner must
+    /// prepaint the full subtree again when the handle receives focus.
+    pub fn register_clipped_tab_stop(&mut self, handle: &FocusHandle) {
+        self.next_frame.tab_stops.insert(handle);
+    }
+
     /// Move focus to next tab stop.
     pub fn focus_next(&mut self, cx: &mut App) {
         if !self.focus_enabled {
