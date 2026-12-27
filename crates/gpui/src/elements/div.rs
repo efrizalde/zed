@@ -2190,7 +2190,7 @@ impl Interactivity {
         );
 
         window.with_optional_element_state::<InteractiveElementState, _>(
-            global_id,
+            global_id.filter(|_| self.needs_interactive_state(window, cx)),
             |element_state, window| {
                 let mut element_state =
                     element_state.map(|element_state| element_state.unwrap_or_default());
@@ -2310,7 +2310,7 @@ impl Interactivity {
             }
         }
         window.with_optional_element_state::<InteractiveElementState, _>(
-            global_id,
+            global_id.filter(|_| self.needs_interactive_state(window, cx)),
             |element_state, window| {
                 let mut element_state =
                     element_state.map(|element_state| element_state.unwrap_or_default());
@@ -2358,10 +2358,27 @@ impl Interactivity {
         )
     }
 
+    // GPUIX gives every host an ID, even plain layout boxes. Keep the ID for
+    // descendants and accessibility, but avoid storing an empty state at every
+    // phase when this host cannot receive input or animate a color.
+    fn needs_interactive_state(&self, window: &Window, cx: &App) -> bool {
+        self.hover_owner.is_none()
+            || self.focusable
+            || self.tracked_scroll_handle.is_some()
+            || self.base_style.overflow.x == Some(Overflow::Scroll)
+            || self.base_style.overflow.y == Some(Overflow::Scroll)
+            || self.base_style.mouse_cursor.is_some()
+            || self.color_transition.is_some()
+            || self.has_hitbox_behavior(window, cx)
+    }
+
     fn should_insert_hitbox(&self, style: &Style, window: &Window, cx: &App) -> bool {
+        style.mouse_cursor.is_some() || self.has_hitbox_behavior(window, cx)
+    }
+
+    fn has_hitbox_behavior(&self, window: &Window, cx: &App) -> bool {
         self.hitbox_behavior != HitboxBehavior::Normal
             || self.window_control.is_some()
-            || style.mouse_cursor.is_some()
             || self.group.is_some()
             || self.scroll_offset.is_some()
             || self.tracked_focus_handle.is_some()
@@ -2451,7 +2468,7 @@ impl Interactivity {
     ) {
         self.hovered = hitbox.map(|hitbox| hitbox.is_hovered(window));
         window.with_optional_element_state::<InteractiveElementState, _>(
-            global_id,
+            global_id.filter(|_| self.needs_interactive_state(window, cx)),
             |element_state, window| {
                 let mut element_state =
                     element_state.map(|element_state| element_state.unwrap_or_default());
